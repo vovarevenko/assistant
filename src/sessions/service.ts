@@ -382,8 +382,10 @@ export class Sessions {
     const connectorServers: Record<string, McpServerConfig> = {}
     if (session.kind === 'assistant') {
       for (const connector of this.connectors) {
-        if (connector.server)
-          connectorServers[connector.name] = connector.server
+        const { server } = connector
+        if (server)
+          connectorServers[connector.name] =
+            typeof server === 'function' ? server() : server
       }
     }
 

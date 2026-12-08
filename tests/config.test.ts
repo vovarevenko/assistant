@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { ConfigError, parseConfig } from '../src/config.ts'
+import { enabledConnectors } from '../src/connectors.ts'
 import { BASE_ENV, PRIMARY_ID, SECOND_ID } from './helpers.ts'
 
 test('a minimal environment yields a configuration with defaults', () => {
@@ -96,7 +97,39 @@ test('connectors switch on only when their credentials are complete', () => {
   assert.deepEqual(config.connectors.icloud, {
     username: 'me@example.com',
     appPassword: 'pw',
+    mailUsername: undefined,
   })
   assert.equal(config.connectors.githubToken, 'gh')
   assert.equal(config.connectors.cloudflareToken, undefined)
+})
+
+const connectorNames = (env: Record<string, string>) =>
+  enabledConnectors(parseConfig({ ...BASE_ENV, ...env }, '/repo')).map(
+    connector => connector.name,
+  )
+
+test('iCloud credentials switch on both the calendar and the mail', () => {
+  assert.deepEqual(connectorNames({}), [])
+  assert.deepEqual(
+    connectorNames({
+      ICLOUD_USERNAME: 'me@icloud.com',
+      ICLOUD_APP_PASSWORD: 'pw',
+    }),
+    ['calendar', 'mail'],
+  )
+})
+
+test('the mail login can differ from the Apple ID', () => {
+  const config = parseConfig(
+    {
+      ...BASE_ENV,
+      ICLOUD_USERNAME: 'me@example.com',
+      ICLOUD_APP_PASSWORD: 'pw',
+      ICLOUD_MAIL_USERNAME: 'me@icloud.com',
+    },
+    '/repo',
+  )
+  assert.ok(config.connectors.icloud)
+  assert.equal(config.connectors.icloud.username, 'me@example.com')
+  assert.equal(config.connectors.icloud.mailUsername, 'me@icloud.com')
 })

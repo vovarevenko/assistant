@@ -71,6 +71,7 @@ const EnvSchema = z.object({
   GIT_USER_EMAIL: z.string().optional(),
   ICLOUD_USERNAME: z.string().optional(),
   ICLOUD_APP_PASSWORD: z.string().optional(),
+  ICLOUD_MAIL_USERNAME: z.string().optional(),
   CLOUDFLARE_API_TOKEN: z.string().optional(),
 })
 
@@ -136,7 +137,12 @@ export interface Config {
   }
   connectors: {
     githubToken?: string
-    icloud?: { username: string; appPassword: string }
+    icloud?: {
+      username: string
+      appPassword: string
+      /** IMAP login when the Apple ID is not the iCloud mail address. */
+      mailUsername?: string
+    }
     cloudflareToken?: string
   }
 }
@@ -301,7 +307,11 @@ export function parseConfig(
       githubToken: e.GITHUB_TOKEN,
       icloud:
         e.ICLOUD_USERNAME && e.ICLOUD_APP_PASSWORD
-          ? { username: e.ICLOUD_USERNAME, appPassword: e.ICLOUD_APP_PASSWORD }
+          ? {
+              username: e.ICLOUD_USERNAME,
+              appPassword: e.ICLOUD_APP_PASSWORD,
+              mailUsername: e.ICLOUD_MAIL_USERNAME,
+            }
           : undefined,
       cloudflareToken: e.CLOUDFLARE_API_TOKEN,
     },

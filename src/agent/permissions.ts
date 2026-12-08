@@ -17,6 +17,15 @@ export type Verdict = 'allow' | 'ask'
 /** Gateway tools of the assistant that always need the owner's confirmation. */
 const CONFIRM_GATEWAY_TOOLS = new Set(['project_deploy'])
 
+/**
+ * Connectors whose tools are split into reading and changing. A tool of such a connector
+ * outside its reading set changes the owner's data and waits for confirmation, whatever
+ * its name, so a tool added to the server later is held back until it is listed here.
+ */
+const READING_TOOLS: Record<string, ReadonlySet<string>> = {
+  mail: new Set(['folders', 'search', 'senders', 'read']),
+}
+
 /** Words in a connector tool name that mark an outward or irreversible action. */
 const RISKY_NAME =
   /(^|_)(delete|remove|destroy|purge|send|pay|transfer|publish)(_|$)/i
@@ -74,6 +83,8 @@ export function classifyAssistantCall(
   if (mcp) {
     if (mcp.server === 'assistant')
       return CONFIRM_GATEWAY_TOOLS.has(mcp.tool) ? 'ask' : 'allow'
+    const reading = READING_TOOLS[mcp.server]
+    if (reading) return reading.has(mcp.tool) ? 'allow' : 'ask'
     return RISKY_NAME.test(mcp.tool) ? 'ask' : 'allow'
   }
   // A sandboxed command that a built-in safety check held back still runs inside the sandbox.
