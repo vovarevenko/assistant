@@ -10,6 +10,7 @@ import { join } from 'node:path'
 
 import type { Config } from './config.ts'
 import type { ProjectCard } from './projects.ts'
+import type { Sessions } from './sessions/service.ts'
 
 const WAIT_MS = 10 * 60_000
 const TAIL_CHARS = 3_000
@@ -82,5 +83,26 @@ export class Deployer {
         resolve({ finished: true, code, output: tail(), logPath })
       })
     })
+  }
+}
+
+/**
+ * Runs a deploy so that a restart of the gateway in the middle of it is reported back: the
+ * session that is told about the outcome is remembered until the command ends. Without a
+ * session the owner gets the general notice after the restart. Shared by the assistant's
+ * `project_deploy` tool and the `/deploy` command.
+ */
+export async function runTracked(
+  deployer: Deployer,
+  sessions: Pick<Sessions, 'noteDeployStarted' | 'noteDeployFinished'>,
+  card: ProjectCard,
+  originSessionId: string | undefined,
+): Promise<DeployResult> {
+  if (originSessionId) sessions.noteDeployStarted(originSessionId)
+  try {
+    return await deployer.run(card)
+  } finally {
+    // Reaching this line means the deploy did not restart the gateway.
+    sessions.noteDeployFinished()
   }
 }

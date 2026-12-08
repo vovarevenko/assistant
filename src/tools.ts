@@ -9,7 +9,7 @@ import {
 import { z } from 'zod'
 
 import { ago, shortId } from './agent/prompt.ts'
-import type { Deployer } from './deploy.ts'
+import { type Deployer, runTracked } from './deploy.ts'
 import type { Home } from './home.ts'
 import { parseTask, renderMeta } from './linear/meta.ts'
 import type { Projects } from './projects.ts'
@@ -357,10 +357,12 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       reply(async ({ slug }) => {
         const card = projects.get(slug)
         if (!card) throw new Error(`Project "${slug}" not found`)
-        sessions.noteDeployStarted(session.id)
-        const result = await deps.deployer.run(card)
-        // Reaching this line means the deploy did not restart the gateway.
-        sessions.noteDeployFinished()
+        const result = await runTracked(
+          deps.deployer,
+          sessions,
+          card,
+          session.id,
+        )
         if (!result.finished) {
           return `The deploy is still running. Log: ${result.logPath}\n\n${result.output}`
         }
