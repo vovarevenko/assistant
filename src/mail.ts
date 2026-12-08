@@ -16,6 +16,7 @@ import {
 import { z } from 'zod'
 
 import { logger } from './log.ts'
+import { performUnsubscribe, pickUnsubscribe } from './unsubscribe.ts'
 
 const log = logger('mail')
 
@@ -33,7 +34,7 @@ export const MAIL_PORT = 993
 
 /** Tool names of the server, split by whether they change the mailbox. */
 export const MAIL_READING_TOOLS = ['folders', 'search', 'senders', 'read']
-export const MAIL_CHANGING_TOOLS = ['move', 'trash', 'flag']
+export const MAIL_CHANGING_TOOLS = ['move', 'trash', 'flag', 'unsubscribe']
 
 export interface MailAccount {
   username: string
@@ -46,7 +47,6 @@ const SCAN_LIMIT_MAX = 50_000
 const FETCH_CHUNK = 500
 const BODY_MAX_BYTES = 2_000_000
 const SUBJECT_LIMIT = 120
-const UNSUBSCRIBE_LIMIT = 200
 
 const APPLE_MAIL_DOMAINS = /@(icloud|me|mac)\.com$/i
 
@@ -152,7 +152,7 @@ function isoDate(value: Date | string | undefined): string {
   return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 16)
 }
 
-const LIST_HEADERS = ['list-id', 'list-unsubscribe']
+const LIST_HEADERS = ['list-id', 'list-unsubscribe', 'list-unsubscribe-post']
 
 /** One line of a search result: headers only, never the body. */
 export function summarize(
@@ -168,9 +168,11 @@ export function summarize(
   }
   const listId = headers.get('list-id')
   const unsubscribe = headers.get('list-unsubscribe')
+  const unsubscribePost = headers.get('list-unsubscribe-post')
   if (listId) summary.listId = listId
-  if (unsubscribe)
-    summary.listUnsubscribe = clip(unsubscribe, UNSUBSCRIBE_LIMIT)
+  // Both headers are given whole: `unsubscribe` and the owner's questions depend on every address.
+  if (unsubscribe) summary.listUnsubscribe = unsubscribe
+  if (unsubscribePost) summary.listUnsubscribePost = unsubscribePost
   if (!flags.has('\\Seen')) summary.unread = true
   if (flags.has('\\Flagged')) summary.flagged = true
   return summary
@@ -557,7 +559,7 @@ export function mailServer(
       ),
       tool(
         'search',
-        'Finds messages in one folder and returns their headers, newest first: UID, date, From, Subject, List-Id, List-Unsubscribe, unread and flagged marks. Never returns bodies.',
+        'Finds messages in one folder and returns their headers, newest first: UID, date, From, Subject, List-Id, List-Unsubscribe and List-Unsubscribe-Post (both whole), unread and flagged marks. Never returns bodies.',
         {
           ...criteriaShape,
           limit: z.number().int().min(1).max(SEARCH_LIMIT_MAX).default(50),
@@ -638,6 +640,12 @@ export function mailServer(
               `To: ${(message.envelope?.to ?? []).map(formatAddress).join(', ')}`,
               `Date: ${isoDate(message.envelope?.date)}`,
               `Subject: ${message.envelope?.subject ?? ''}`,
+              ...(typeof summary.listUnsubscribe === 'string'
+                ? [`List-Unsubscribe: ${summary.listUnsubscribe}`]
+                : []),
+              ...(typeof summary.listUnsubscribePost === 'string'
+                ? [`List-Unsubscribe-Post: ${summary.listUnsubscribePost}`]
+                : []),
               ...(attachments.length
                 ? [`Attachments: ${attachments.join('; ')}`]
                 : []),
@@ -741,6 +749,34 @@ export function mailServer(
               await client.messageFlagsRemove(uids, remove, { uid: true })
             return json({ changed: uids.length })
           })
+        }),
+      ),
+      tool(
+        'unsubscribe',
+        'Unsubscribes from the mailing that one message belongs to, using its own List-Unsubscribe header: a one-click POST (RFC 8058) when the sender declares it, otherwise a GET of the https address. Mailto addresses are not used. Returns the method, the host and the HTTP status; a 2xx on GET may only be a confirmation page. Does not change the mailbox.',
+        {
+          folder: criteriaShape.folder,
+          uid: z.number().int().positive(),
+        },
+        reply(async ({ folder, uid }) => {
+          const headers = await mailbox.inFolder(folder, true, async client => {
+            const message = await client.fetchOne(String(uid), HEADER_QUERY, {
+              uid: true,
+            })
+            if (!message)
+              throw new Error(`No message ${String(uid)} in ${folder}`)
+            return parseHeaders(message.headers)
+          })
+          const target = pickUnsubscribe(
+            headers.get('list-unsubscribe'),
+            headers.get('list-unsubscribe-post'),
+          )
+          if ('error' in target) throw new Error(target.error)
+          const result = await performUnsubscribe(target)
+          const outcome = result.ok
+            ? `${result.method} to ${result.host}: HTTP ${String(result.status)}${result.method === 'GET' ? '; the page may still ask to confirm' : ''}`
+            : `${result.method} to ${result.host} failed: HTTP ${String(result.status)}`
+          return json({ uid, ...result, summary: outcome })
         }),
       ),
     ],

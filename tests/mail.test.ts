@@ -184,3 +184,14 @@ test('a changing tool needs an explicit selection, checked before connecting', (
     selector({ folder: 'INBOX', from: ['shop.example'] }),
   )
 })
+
+test('a long List-Unsubscribe is given whole, with its Post header', () => {
+  const long = `<https://shop.example/u?token=${'a'.repeat(400)}>`
+  const summary = summarize(
+    message(1, 'deals@shop.example', {
+      headers: `List-Unsubscribe: ${long}\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n`,
+    }),
+  )
+  assert.equal(summary.listUnsubscribe, long)
+  assert.equal(summary.listUnsubscribePost, 'List-Unsubscribe=One-Click')
+})
