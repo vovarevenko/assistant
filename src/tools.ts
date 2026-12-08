@@ -122,6 +122,16 @@ function taskLine(task: TaskRow): string {
 
 /** In `session_list`, a longer last answer keeps only its end; `session_info` gives all of it. */
 const LIST_TEXT_LIMIT = 1_500
+/** In `session_list`, the owner's last request keeps only its beginning. */
+const LIST_REQUEST_LIMIT = 300
+
+const LAST_TURN: Record<string, string> = {
+  ok: 'ok',
+  error: 'error',
+  stopped: 'stopped by the owner',
+  interrupted:
+    'interrupted: a restart of the gateway cut it short, nothing was answered',
+}
 
 /** One session as the assistant sees it when it reviews the open sessions. */
 export function sessionCard(
@@ -164,7 +174,7 @@ export function sessionCard(
   // Sessions that finished turns before full answers were kept have only the short preview.
   const unrecorded = !session.last_turn && Boolean(session.summary)
   const turn = session.last_turn
-    ? `last turn: ${session.last_turn}, ${ago(session.last_activity_at, now)}`
+    ? `last turn: ${LAST_TURN[session.last_turn] ?? session.last_turn}, ${ago(session.last_activity_at, now)}`
     : unrecorded
       ? 'last turn: outcome not recorded, the full answer was not kept'
       : 'no finished turn yet'
@@ -176,12 +186,22 @@ export function sessionCard(
       : text.length > textLimit
         ? `…${text.slice(-textLimit)}`
         : text
+  const request = session.last_request.trim()
+  // A list shortens the request like the answer; a full card shows all of it.
+  const requestLimit = Number.isFinite(textLimit)
+    ? LIST_REQUEST_LIMIT
+    : Number.POSITIVE_INFINITY
+  const asked =
+    request.length > requestLimit
+      ? `${request.slice(0, requestLimit - 1)}…`
+      : request
   const facts = [
     `### "${session.title || 'untitled'}" (${shortId(session.id)})`,
     `- ${scope}; ${where}; ${pin}`,
     `- ${flags.length > 0 ? `busy: ${flags.join('; ')}` : 'idle'}`,
     task ? `- ${task}` : '',
     `- ${turn}`,
+    asked ? `- Last message of the owner here: ${asked}` : '',
     '- Last answer:',
   ].filter(Boolean)
   return `${facts.join('\n')}\n\n${answer}`

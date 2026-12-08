@@ -9,6 +9,7 @@ import { Home } from '../src/home.ts'
 import { verifyLinearSignature } from '../src/http.ts'
 import { Limits } from '../src/limits.ts'
 import { Projects } from '../src/projects.ts'
+import type { TurnOutcome } from '../src/sessions/live.ts'
 import { SessionError, Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
 import { splitText } from '../src/telegram/transport.ts'
@@ -446,4 +447,64 @@ test('a session card shows its state and the end of a long last answer', async (
   const legacy = sessionCard(old, idle, undefined, 30, now)
   assert.match(legacy, /outcome not recorded/)
   assert.match(legacy, /\(preview only\) Done, the site is up\.$/)
+})
+
+function outcome(overrides: Partial<TurnOutcome> = {}): TurnOutcome {
+  return {
+    ok: true,
+    interrupted: false,
+    text: 'Done.',
+    claudeUuid: null,
+    durationMs: 1,
+    inputs: [{ text: 'go', origin: 'owner' }],
+    neverStarted: false,
+    ...overrides,
+  }
+}
+
+test('a turn cut by a restart is interrupted and keeps the last answer the owner saw', async () => {
+  const { store, sessions, home } = await setup()
+  const session = store.createSession({ kind: 'assistant', cwd: home.dir })
+  const row = () => {
+    const current = store.getSession(session.id)
+    assert.ok(current)
+    return current
+  }
+  sessions.recordTurn(row(), outcome({ ok: false, text: 'API error' }))
+  assert.equal(row().last_turn, 'error')
+  sessions.shutdown()
+  sessions.recordTurn(row(), outcome({ ok: false, text: 'aborted' }))
+  assert.equal(row().last_turn, 'interrupted')
+  assert.equal(row().last_text, 'API error')
+})
+
+test('a session card shows a turn cut by a restart and what the owner asked', async () => {
+  const { store, home } = await setup()
+  const now = Date.UTC(2026, 11, 20)
+  const idle = {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  }
+  const session = store.createSession({ kind: 'assistant', cwd: home.dir })
+  store.updateSession(session.id, {
+    last_turn: 'interrupted',
+    last_request: `Deploy the assistant ${'please '.repeat(80)}`,
+  })
+  const cut = store.getSession(session.id)
+  assert.ok(cut)
+  const card = sessionCard(cut, idle, undefined, 30, now)
+  assert.match(card, /last turn: interrupted: a restart of the gateway/)
+  assert.match(
+    card,
+    /Last message of the owner here: Deploy the assistant please/,
+  )
+  assert.match(card, /…\n- Last answer/, 'a list shortens a long request')
+  assert.doesNotMatch(
+    sessionCard(cut, idle, undefined, Number.POSITIVE_INFINITY, now),
+    /…\n- Last answer/,
+    'the full card shows all of it',
+  )
 })

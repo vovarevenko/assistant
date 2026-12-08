@@ -32,8 +32,13 @@ export interface SessionRow {
   summary: string
   /** Full text of the last answer, as the owner saw it; empty before the first finished turn. */
   last_text: string
-  /** How the last turn ended: `ok`, `error` or `stopped`; empty before the first finished turn. */
+  /**
+   * How the last turn ended: `ok`, `error`, `stopped` (by the owner) or `interrupted` (cut by a
+   * restart of the gateway); empty before the first finished turn.
+   */
   last_turn: string
+  /** The latest message of the owner in this session, so an unfinished turn still shows what was asked. */
+  last_request: string
   created_at: number
   last_activity_at: number
 }
@@ -133,6 +138,7 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN last_text TEXT NOT NULL DEFAULT '';
   ALTER TABLE sessions ADD COLUMN last_turn TEXT NOT NULL DEFAULT '';
   `,
+  `ALTER TABLE sessions ADD COLUMN last_request TEXT NOT NULL DEFAULT '';`,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -153,6 +159,7 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'summary',
   'last_text',
   'last_turn',
+  'last_request',
   'last_activity_at',
 ])
 
@@ -184,9 +191,10 @@ export class Store {
       'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;',
     )
     this.migrate()
-    // A turn cannot survive a restart of the gateway, so nothing is running at boot.
+    // A turn cannot survive a restart of the gateway: one still running was cut short.
     this.db.exec(
-      `UPDATE sessions SET status = 'idle' WHERE status = 'running'; UPDATE tasks SET running = 0;`,
+      `UPDATE sessions SET status = 'idle', last_turn = 'interrupted' WHERE status = 'running';
+       UPDATE tasks SET running = 0;`,
     )
   }
 

@@ -98,6 +98,7 @@ const TITLE_LIMIT = 48
 const SUMMARY_LIMIT = 160
 /** The last answer is kept up to this length; a longer one keeps its end, where questions to the owner usually are. */
 const LAST_TEXT_LIMIT = 8_000
+const REQUEST_LIMIT = 2_000
 const EVENT_TEXT_LIMIT = 4_000
 const DAY_MS = 86_400_000
 
@@ -160,6 +161,8 @@ export class Sessions {
   private readonly waiting: { sessionId: string; input: TurnInput }[] = []
   private readonly listeners: TurnListener[] = []
   private readonly reports = new Map<string, TaskReport>()
+  /** Set on shutdown: a turn that ends from now on was cut short by the restart. */
+  private stopping = false
   private readonly retried = new Set<string>()
   /** Number of tool calls of a session waiting for the owner's confirmation. */
   private readonly asking = new Map<string, number>()
@@ -291,6 +294,11 @@ export class Sessions {
 
   /** Hands an input to a session, starting its process when needed. */
   dispatch(session: SessionRow, input: TurnInput): void {
+    // Kept apart from the transcript, so that a turn cut short still shows what was asked.
+    if (input.origin === 'owner')
+      this.store.updateSession(session.id, {
+        last_request: clip(input.text, REQUEST_LIMIT),
+      })
     const live = this.live.get(session.id)
     if (live && !live.isClosed) {
       live.push(input)
@@ -477,16 +485,10 @@ export class Sessions {
       return
     }
 
+    this.recordTurn(session, outcome)
     const live = this.live.get(sessionId)
-    this.store.updateSession(sessionId, {
-      status: live?.busy ? 'running' : 'idle',
-      last_activity_at: Date.now(),
-      summary: clip(outcome.text, SUMMARY_LIMIT),
-      last_text: tail(outcome.text, LAST_TEXT_LIMIT),
-      last_turn: outcome.interrupted ? 'stopped' : outcome.ok ? 'ok' : 'error',
-    })
 
-    const target = this.target(session)
+    const target = this.stopping ? undefined : this.target(session)
     if (target) {
       const body = outcome.interrupted
         ? [outcome.text, `_${t('turn.stopped')}_`].filter(Boolean).join('\n\n')
@@ -517,11 +519,34 @@ export class Sessions {
         }),
       ),
     )
-    this.notifyParent(session, outcome)
+    if (!this.stopping) this.notifyParent(session, outcome)
 
     if (this.restartAfterTurn.delete(sessionId) && live && !live.busy)
       live.close()
     this.drain()
+  }
+
+  /** Stores how a finished turn ended. */
+  recordTurn(session: SessionRow, outcome: TurnOutcome): void {
+    this.store.updateSession(session.id, {
+      status:
+        !this.stopping && this.live.get(session.id)?.busy ? 'running' : 'idle',
+      last_activity_at: Date.now(),
+      // A turn cut by a restart told the owner nothing: the last answer stays as it was.
+      ...(this.stopping
+        ? {}
+        : {
+            summary: clip(outcome.text, SUMMARY_LIMIT),
+            last_text: tail(outcome.text, LAST_TEXT_LIMIT),
+          }),
+      last_turn: this.stopping
+        ? 'interrupted'
+        : outcome.interrupted
+          ? 'stopped'
+          : outcome.ok
+            ? 'ok'
+            : 'error',
+    })
   }
 
   /** Tells the assistant session that started an executor how its turn ended. */
@@ -1112,6 +1137,7 @@ export class Sessions {
 
   /** Stops every process. Sessions stay resumable: their transcripts are on disk. */
   shutdown(): void {
+    this.stopping = true
     for (const abort of this.aborts.values()) abort.abort()
     for (const live of this.live.values()) live.close()
   }

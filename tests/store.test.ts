@@ -112,17 +112,29 @@ test('only idle, unpinned sessions older than the cutoff expire', () => {
   )
 })
 
-test('running state does not survive a restart of the gateway', () => {
+test('a turn running at a restart of the gateway is recorded as interrupted', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'assistant-store-')), 'state.db')
   const before = new Store(path)
   const session = before.createSession({ kind: 'assistant', cwd: '/home' })
-  before.updateSession(session.id, { status: 'running' })
+  const quiet = before.createSession({ kind: 'assistant', cwd: '/home' })
+  before.updateSession(session.id, {
+    status: 'running',
+    last_turn: 'ok',
+    last_text: 'Started the executor.',
+    last_request: 'Deploy the assistant',
+  })
+  before.updateSession(quiet.id, { last_turn: 'ok' })
   before.upsertTask(task('1', 'A-1'))
   before.markTaskRunning('1', true)
   before.close()
 
   const after = new Store(path)
-  assert.equal(after.getSession(session.id)?.status, 'idle')
+  const cut = after.getSession(session.id)
+  assert.equal(cut?.status, 'idle')
+  assert.equal(cut.last_turn, 'interrupted')
+  assert.equal(cut.last_request, 'Deploy the assistant')
+  assert.equal(cut.last_text, 'Started the executor.')
+  assert.equal(after.getSession(quiet.id)?.last_turn, 'ok')
   assert.equal(after.getTask('1')?.running, 0)
   after.close()
 })
