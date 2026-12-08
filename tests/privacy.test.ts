@@ -6,7 +6,7 @@ import { test } from 'node:test'
 
 import type { Update } from 'grammy/types'
 
-import { baseEnvironment } from '../src/agent/options.ts'
+import { baseEnvironment, buildOptions } from '../src/agent/options.ts'
 import {
   classifyAssistantCall,
   classifyExecutorCall,
@@ -188,6 +188,27 @@ test('the executor prompt has project context and no personal context', () => {
       `the executor prompt must not contain "${forbidden}"`,
     )
   }
+})
+
+test('an executor loads the skills every agent works by and none of the assistant', () => {
+  const config = testConfig()
+  const store = new Store(':memory:')
+  const pluginsOf = (kind: 'assistant' | 'executor') =>
+    buildOptions({
+      config,
+      session: store.createSession({ kind, cwd: '/w/blog' }),
+      systemPrompt: '',
+      mcpServers: {},
+      canUseTool: () => Promise.resolve({ behavior: 'allow' }),
+      abortController: new AbortController(),
+      connectors: [],
+    }).plugins?.map(plugin => plugin.path)
+  const everyAgent = join(config.rootDir, 'plugin-git')
+  assert.deepEqual(pluginsOf('executor'), [everyAgent])
+  assert.deepEqual(pluginsOf('assistant'), [
+    everyAgent,
+    join(config.rootDir, 'plugin'),
+  ])
 })
 
 test('an agent process inherits no gateway secrets from the environment', () => {

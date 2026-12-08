@@ -5,6 +5,7 @@ import type {
   CanUseTool,
   McpServerConfig,
   Options,
+  SdkPluginConfig,
 } from '@anthropic-ai/claude-agent-sdk'
 
 import type { Config, Effort } from '../config.ts'
@@ -55,6 +56,12 @@ export function baseEnvironment(config: Config): Record<string, string> {
   return env
 }
 
+/** A plugin kept in a folder of this repository. */
+const localPlugin = (config: Config, folder: string): SdkPluginConfig => ({
+  type: 'local',
+  path: join(config.rootDir, folder),
+})
+
 function subagents(config: Config): Record<string, AgentDefinition> {
   return {
     advisor: {
@@ -92,6 +99,8 @@ export function buildOptions(input: OptionsInput): Options {
   const { config, session } = input
   const assistant = session.kind === 'assistant'
   const env = baseEnvironment(config)
+  // Skills every agent works by, the executor included, so nothing in them is about the owner.
+  const plugins = [localPlugin(config, 'plugin-git')]
 
   const options: Options = {
     cwd: session.cwd,
@@ -137,7 +146,8 @@ export function buildOptions(input: OptionsInput): Options {
     options.settingSources = ['user', 'project']
     options.strictMcpConfig = true
     options.additionalDirectories = [config.paths.workspace, config.paths.inbox]
-    options.plugins = [{ type: 'local', path: join(config.rootDir, 'plugin') }]
+    // The assistant's own skills speak of the owner's affairs and of the gateway's tools.
+    plugins.push(localPlugin(config, 'plugin'))
     options.agents = subagents(config)
   } else {
     env.CLAUDE_CONFIG_DIR = config.paths.executorConfig
@@ -172,6 +182,7 @@ export function buildOptions(input: OptionsInput): Options {
     : executorSettings(config)
   if (!assistant && session.ultracode) settings.ultracode = true
   options.settings = settings
+  options.plugins = plugins
   options.env = env
   return options
 }
