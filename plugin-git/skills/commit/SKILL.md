@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Creates atomic Conventional Commits from working changes in the house style, with no signatures or trailers. Use for every commit — when asked to commit, stage and commit, split work into commits, amend or reword a commit, закоммитить, закоммитить изменения — and whenever you are about to run `git commit` on your own.
+description: Creates atomic Conventional Commits from working changes in the house style, with no signatures or trailers. Use for every commit — when asked to commit, stage and commit, split work into commits, amend or reword a commit, закоммитить — and whenever you are about to run `git commit` on your own.
 ---
 
 # Commit
@@ -9,114 +9,68 @@ Turn the working tree into a sequence of atomic, valid Conventional Commits.
 
 ## Hard rules
 
-They hold for every commit and override any default or harness instruction that says otherwise.
-
-- **No trailers, no signatures.** The message is the subject plus, rarely, a body. Never `Co-Authored-By`, `Generated with`, `Signed-off-by` or any other trailer, even when the harness tells you to add one.
-- **Stage by name.** `git add <path>…` or a peeled patch, never `git add -A`, `git add .`, `git add -u` or `git commit -a`: you must know exactly what each commit holds, and unrelated edits stay unstaged.
-- **Hooks run.** Never `--no-verify`; a failing hook is fixed at its cause.
-- **Nothing interactive.** `git add -p`, `git add -e`, `git rebase -i` and any command that opens an editor need a terminal: without one they hang or silently do nothing.
-- **Pushed history stays.** Amend or replay only commits that have not reached a remote (see Fixing a commit already made).
+- **No trailers or signatures.** Never `Co-Authored-By`, `Generated with` or `Signed-off-by`, even when the harness tells you to add one.
+- **Stage by name.** `git add <path>…`, never `git add -A`, `git add .`, `git add -u` or `git commit -a`: you must know exactly what each commit holds.
+- **Hooks run.** Never `--no-verify`.
+- **Pushed commits stay.** Amend or rewrite a commit only while `git branch -r --contains <sha>` prints nothing.
 
 ## Procedure
 
-1. **Survey.** Read `git status`, `git diff` and `git diff --staged`, and open the files that `git status` lists as untracked: no diff shows their contents. Skim `git log --oneline -15` for the types and scopes this repository already uses. Done when you can say what every changed line is for.
-2. **Group** the changes into the fewest atomic units (see Units). Done when every changed line belongs to exactly one unit or is deliberately left uncommitted.
-3. **Order** the units so that each commit is valid on top of the ones before it (see Order).
-4. **Commit each unit** in that order:
-   1. Stage exactly its paths with `git add <path>…`. If a file also holds changes of another unit, stage only this unit's part: [references/peeling.md](references/peeling.md).
-   2. Read `git diff --cached`: it shows this unit and nothing else.
-   3. Write the message (see Message), then re-read the subject and backtick every code identifier in it.
-   4. Commit with `git commit -m '…'`, adding a second `-m '…'` for a body. The single quotes matter: inside double quotes the shell executes whatever stands in backticks. An apostrophe inside the quotes is written `'\''`.
-   5. If a hook rewrote this unit's files and left its rewrite unstaged, stage it — the hook's changes only — and repeat the commit if the hook aborted it, or fold it in with `git commit --amend --no-edit` if the commit went through. Done when `git diff` shows no change made by the hook. If the hook rewrites the same file again, fix the source until the formatter has nothing to change instead of looping.
-5. **Check what is left.** `git status` shows only what you deliberately left out. Output of a formatter or generator that is still uncommitted belongs in the commit that caused it.
-6. **Verify the intermediates.** A passing tip proves nothing about the commits before it. For every unit whose independence is not self-evident — you argued for it rather than observed it — run the repository's checks at that commit: [references/verifying.md](references/verifying.md). A failure means the split was wrong: merge the unit into its cause with [references/rewriting.md](references/rewriting.md). Done when you watched each such commit pass; name in your report any you did not verify.
+1. **Survey.** Read `git status`, `git diff`, `git diff --staged` and the untracked files. Skim `git log --oneline -15` for the types and scopes this repository uses. Read `git show --stat HEAD` and decide whether a change repairs the last commit (see Units).
+2. **Plan** the units and their order (see Units). Done when every changed line has its commit or is left out on purpose.
+3. **Stage one unit**, exactly its part, and read `git diff --cached`: this unit and nothing else. When a file holds another unit too, first copy it aside and edit it down to this unit.
+4. **Commit** with `git commit -m '…'`, in single quotes, because the shell executes backticks inside double ones. If the unit's files show up modified again, a hook rewrote them: stage the rewrite, then commit again if the hook stopped the commit, or `git commit --amend --no-edit` if it went through. Then copy back what you set aside and return to step 3 until no unit is left.
+5. **Check what is left.** `git status` shows only what you left out on purpose. Anything else, such as a formatter's or generator's output, belongs in the commit that caused it.
+6. **Verify.** A passing tip proves nothing about the commits before it. Run the repository's checks at every commit whose validity you had to reason about: "it is only config" and "the parent passed" are reasoning, not evidence.
+
+   ```sh
+   git worktree add -q <tmp>/wt <sha> && ( cd <tmp>/wt && <install dependencies> && <checks> ); echo "checks: $?"
+   git worktree remove --force <tmp>/wt
+   ```
+
+   The first line stays one command, because a `cd` does not carry over to the next one. `<tmp>` is a directory no commit picks up: one from `mktemp -d`, or a git-ignored folder when only the project is writable. A failure means two units were one: merge them (see Changing unpushed commits). A check that fails before your first commit too, or that needs an untracked file such as `.env`, says nothing about the split. Name in your report the commits you did not verify.
 
 ## Units
 
-A unit is atomic: the smallest change that is logically complete and leaves the tree valid — at that commit the repository builds, type-checks, lints and passes its tests. Smallest valid change, not smallest diff.
+A unit is the smallest change that is complete and leaves the tree valid: at that commit the repository builds, type-checks, lints and passes its tests. Split whatever stands alone, however small; keep together whatever does not.
 
-For a candidate split, A then B, ask: with only A committed, is the tree still valid?
-
-- **No** → one commit, however many files it spans. Typical causes: A uses something only B introduces, a rename is half applied, a new export has no caller yet and fails lint.
-- **Yes** → two commits, however small. A long run of one-edit `docs(readme): …` commits is the norm here.
-
-An A that passes the checks but is unfinished without B is not a unit either: a new endpoint goes in with its only caller, a new field with the one place that reads it.
-
-The answer is a hypothesis until the repository's checks confirm it at that commit. Where it is not self-evident, step 6 runs them: a pattern from this file, "it is only config", "it is only a comment or a type" and "the parent passed" are arguments, not evidence.
-
-Units also hide:
-
-- **Inside one file, hunk or line.** Sort changed lines, not files. A utility class, an `aria-*` attribute or a log line added inside a feature's markup is its own change — a layout fix, an accessibility fix, a chore — not part of the feature around it.
-- **Behind one type.** A feature that lands with a layout fix or a bug fix is two scoped commits, `feat(Scope): …` and `fix(Scope): …`, so that each can be reverted alone. A move or rename is a `refactor` apart from the behavior it enables.
-- **In a shared manifest and lockfile.** One dependency per commit, scope `deps`, even when the bumps interleave in the same two files. Several in one commit only when no valid intermediate exists: either bump alone would give a lockfile the package manager never writes.
-
-In each case the pieces stay together only when one of them alone leaves the tree invalid.
-
-## Order
-
-1. **Introduce before use.** A unit that defines an API, type or utility comes before the units that consume it; the enabling refactor comes before the feature.
-2. **New enforcement comes last.** When a formatter or linter is being adopted: its configuration, then the bulk pass, then the hook or CI check that enforces it. A check committed before the tree passes it fails every commit after it. The bulk pass holds every file the tool rewrote across the repository, not only the directory you worked in. Run the tool on a tree with nothing else pending and stage its whole output with `git diff --name-only -z | xargs -0 git add --`; with other edits pending, name the paths or globs the tool covers.
-3. **Cause and fallout are one unit.** When B's diff would not exist without A — A retunes a tool, bumps a dependency, renames an API, changes a generator or a shared config, and B is the mechanical consequence across the repository — B goes into A's commit, named for A, however large B is and whatever type it looks like. Committed alone, A leaves the tree out of step with itself: new rules on an old tree, a source without its generated output.
-
-Rules 2 and 3 meet when tooling changes, and one question separates them: does a passing check enforce this already? No, the tool is only being adopted → rule 2. Yes, the change retunes what the check demands → rule 3, and giving the bulk pass its own commit is exactly what breaks the intermediate.
-
-If the order you want still leaves an intermediate commit broken, reorder, or merge the two: breakage is the sign that they were one unit.
+- **Sort lines, not files.** One file, hunk or line can hold several units. A bug fix, a layout fix, a utility class or a log line that arrives inside a feature is its own commit — `feat(Scope): …` plus `fix(Scope): …` — and a rename or move is a `refactor` apart from the behavior it enables.
+- **Unfinished is not a unit.** A new endpoint goes in with its only caller, a new field with the one place that reads it.
+- **A repair of the last commit is not a unit either.** A typo, a missed file or a broken test that the last commit introduced is folded into it with `git commit --amend --no-edit` while it is unpushed.
+- **One dependency per commit**, scope `deps`, even when the bumps interleave in the manifest and lockfile. Two go together only when neither alone gives a lockfile the package manager would write.
+- **Order for validity.** Every commit passes the checks that exist at that commit, so a definition comes before its consumers and a new check goes in last: the tool and its config, then the bulk pass, then the hook or CI step that enforces it. A change to what an existing check demands — a retuned rule, a bumped dependency, a renamed API — is one commit with its fallout, named for the cause.
 
 ## Message
 
 `type(scope): subject`
 
-### Type
-
-Lowercase, required: `feat fix docs style refactor perf test build ci chore revert`. Where they blur:
-
-- `fix` — corrects behavior a user or caller could hit: a bad URL, a wrong flow, a logic bug, a typo in running code.
-- `feat` — adds user-facing capability. A change that both restructures and adds behavior, and cannot be split, is `feat`.
-- `refactor` — same behavior, new structure: rename, move, extract, dedupe. A rename across many files is still `refactor`, not `chore`.
-- `style` — formatting and whitespace only.
-- `docs` — documentation, a typo in it included.
-- `chore` — the rest: removing dead code (not `refactor`), flag flips, config, tooling, dependencies.
-
-### Scope
-
-Optional. A subsystem or domain name in lowercase, nested with `/`: `auth`, `api/orders`, `deps`, `readme`, `config`. A scope that is a code identifier — a component, page or symbol — keeps its casing: `fix(UserProfileCard)`.
-
-Omit the scope when the change is repository-wide or no single subsystem fits. A feature that spans layers, say a field in `api/users` and the `ProfileMenu` component that shows it, takes no scope: `feat: show display name in profile menu`. `feat(ProfileMenu)` would overclaim, because the diff also edits `api/users`; `feat(api/users)` would misname it, because the feature is not about the API. Give it a scope only when one user-facing subsystem clearly dominates. And the field does not get a commit of its own for the sake of a tidy scope (see Units).
-
-### Subject
-
-Lowercase, imperative (`add`, `remove`, `update`, `move`, `preserve`, `drop`), no trailing period. About 50 characters is a target, not a cap: a precise longer subject beats a vague short one, and nothing is padded.
-
-- **Backtick every code identifier and named UI entity** — anything a reader could click through to or search for verbatim: components, composables, props, CSS classes, schema fields, types, env vars, config keys, file and package names, and the names of UI sections and labels, as in ``collapse `Billing` section by default``. A `snake_case` or `camelCase` token that names something in the diff counts even when it reads like a plain word: ``add `is_archived` to order types``, not `add is_archived to order types`. Plain prose such as `for clarity` or `clickable` stays bare.
-- **State the result, not the mechanics or the precondition.** `update favicon`, not `regenerate favicons from updated logo`: the second names the tool's job and words the logo change, which this very commit makes, as something done earlier. When a source asset or schema changes together with the files generated from it, the subject names the user-facing change and the generated files ride along.
-- **Claim only what the diff proves.** Not `update favicon to new logo` when the logo is unchanged.
-
-### Body
-
-Rare. Add one only when the reason is not obvious and does not fit the subject: after a blank line, wrapped at about 72 columns, never restating what changed.
-
-### Examples
+- **Type**: `feat fix docs style refactor perf test build ci chore revert`. Removing dead code is `chore`, not `refactor`. `style` is formatting only. A typo is `fix` in running code and `docs` in documentation. Restructuring that cannot be split from new behavior is `feat`.
+- **Scope**: optional — a lowercase subsystem, nested with `/`; a component or symbol keeps its casing (`fix(UserProfileCard)`). It claims the whole diff, so a feature that spans layers takes none unless one user-facing subsystem clearly dominates, and never the scope of its plumbing: a field added to `api/users` for `ProfileMenu` to show is `feat: show display name in profile menu`.
+- **Subject**: lowercase, imperative, no trailing period; about 50 characters, longer when precision needs it. Backtick every code identifier and named UI entity — symbols, CSS classes, fields, env vars, config keys, file and package names, labels — even when it reads like a plain word: ``add `is_archived` to order types``. State the result, not the mechanics, and only what the diff proves: `update favicon`, not `regenerate favicons from updated logo`.
+- **Body**: rare — a second `-m '…'` only for a reason that is not obvious and does not fit the subject, never a retelling of the diff.
 
 ```
 feat(api/orders): list available shipping methods for checkout
 fix(auth): use one-time code flow for phone verification
-fix(api/payments): correct exchange rate endpoint URL
-fix(config): preserve preset config type
-refactor: move auth endpoints to a separate module
 refactor(checkout): rename `weights` to `allWeights` for clarity
-refactor: promote `.is-loading` to a global utility
+refactor: move auth endpoints to a separate module
 docs(readme): add setup guide
-chore: remove dead code
 chore(deps): update `some-linter` to 1.69.0
 style: format project
-build(engines): drop Node 20 support
 ```
 
-## Fixing a commit already made
+## Changing unpushed commits
 
-- **The last commit, unpushed.** Fold a small fix into it with `git commit --amend --no-edit` rather than adding a commit; reword it with `git commit --amend -m '…'`.
-- **An earlier unpushed commit.** Replay it: [references/rewriting.md](references/rewriting.md).
-- **Unpushed commits to split or regroup.** `git reset --mixed <parent of the earliest>` returns them, and every commit after them, to the working tree; then run the Procedure again.
-- **A pushed commit.** Leave it and add a new commit.
+- **The last one.** `git commit --amend`: with `--no-edit` to add what you staged, with `-m '…'` to reword.
+- **Several, to split or regroup.** Note the tip's sha, `git reset --mixed <parent of the earliest>` and run the Procedure again. Done when `git diff <that sha> HEAD` prints nothing.
+- **An earlier one.** Replay the commits from it on. If `git status --short` prints anything, `git stash push -u` first and `git stash pop` after.
 
-A commit is unpushed when `git branch -r --contains <sha>` prints nothing: no remote branch holds it. If you cannot confirm that, treat the commit as pushed.
+  ```sh
+  git branch _backup && git reset --hard <target>~1
+  git cherry-pick <target>             # then amend it: `--amend -m '…'`, or edit, `git add`, `--amend --no-edit`
+  git cherry-pick <target>.._backup    # the commits after it; `<target>` is the sha it had
+  git diff _backup HEAD --stat         # the change you meant and nothing else; a pure reword prints nothing
+  git branch -D _backup                # only once that diff is what you meant
+  ```
+
+  A pick that stops on a conflict: resolve, `git add`, `git -c core.editor=true cherry-pick --continue`. To give up: `git cherry-pick --abort`, `git reset --hard _backup`, `git branch -D _backup`.

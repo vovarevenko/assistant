@@ -34,19 +34,6 @@ test('both prompts send every commit through a skill that exists', () => {
   }
 })
 
-test('the files the commit skill points to are there', () => {
-  const skill = join(PLUGIN, 'skills', 'commit')
-  const links = [
-    ...readFileSync(join(skill, 'SKILL.md'), 'utf8').matchAll(
-      /\]\((references\/[^)#]+)\)/g,
-    ),
-  ].map(match => match[1] ?? '')
-  assert.ok(links.length > 0, 'the skill keeps its recipes in references/')
-  for (const link of links) {
-    assert.ok(existsSync(join(skill, link)), `${link} is missing`)
-  }
-})
-
 test('no profile signs its commits', () => {
   const config = testConfig()
   for (const settings of [
