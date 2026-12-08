@@ -1,47 +1,27 @@
 /**
  * Reactions of the owner to messages of the bot: a short answer without typing.
- * This table is the single place that says what each emoji means and whether it wakes the
- * session. Emoji outside the table are ignored.
+ * This table is the single place that says which emoji answers what. A custom emoji from
+ * the owner's pack counts as the ordinary emoji it stands for. Emoji outside the table are
+ * ignored.
  */
+const MEANINGS: readonly (readonly [string, readonly string[]])[] = [
+  ['ok, agreed, go ahead', ['👌', '😐', '🫡']],
+  ['yes', ['👍']],
+  ['no', ['👎']],
+  ['I did not get it — explain in more detail, why?', ['❓']],
+  ['up to you — decide yourself', ['🫠', '🙃', '🤷']],
+]
 
-export interface ReactionMeaning {
-  /** What the owner says with the emoji, as the model reads it. */
-  meaning: string
-  /** False: no turn is started; the reaction joins the next input of the session as a note. */
-  wake: boolean
-}
-
-export const REACTIONS: ReadonlyMap<string, ReactionMeaning> = new Map([
-  ['👌', { meaning: 'ok — yes, agreed, go on', wake: true }],
-  ['👍', { meaning: 'yes — agreed, go on', wake: true }],
-  ['🫡', { meaning: 'agreed — yes, go on', wake: true }],
-  ['😐', { meaning: 'fine, acceptable — yes, go on', wake: true }],
-  ['👎', { meaning: 'no', wake: true }],
-  ['🙃', { meaning: 'up to you — decide yourself', wake: true }],
-  [
-    '🤷',
-    {
-      meaning: 'I do not know — decide yourself or suggest an option',
-      wake: true,
-    },
-  ],
-  [
-    '❓',
-    {
-      meaning: 'I did not get it / what next? — explain briefly',
-      wake: true,
-    },
-  ],
-  ['😘', { meaning: 'thanks', wake: false }],
-  ['🤩', { meaning: 'wow, great', wake: false }],
-  ['⏳', { meaning: 'wait, I will answer later', wake: false }],
-])
+export const REACTIONS: ReadonlyMap<string, string> = new Map(
+  MEANINGS.flatMap(([meaning, emoji]) =>
+    emoji.map(item => [item, meaning] as const),
+  ),
+)
 
 /** Spellings of the same reaction that Telegram or an emoji pack may use. */
 const ALIASES: ReadonlyMap<string, string> = new Map([
   ['❔', '❓'],
   ['?', '❓'],
-  ['⌛', '⏳'],
 ])
 
 /**
@@ -50,9 +30,9 @@ const ALIASES: ReadonlyMap<string, string> = new Map([
  */
 export function baseEmoji(emoji: string): string {
   const plain = emoji
-    .replace(/[︎️]/gu, '')
+    .replace(/[\u{FE0E}\u{FE0F}]/gu, '')
     .replace(/[\u{1F3FB}-\u{1F3FF}]/gu, '')
-    .replace(/‍[♀♂]$/u, '')
+    .replace(/\u{200D}[\u{2640}\u{2642}]$/u, '')
     .trim()
   return ALIASES.get(plain) ?? plain
 }
@@ -77,11 +57,6 @@ function quoted(text: string | null): string {
   return `your message:\n${lines.join('\n')}`
 }
 
-export interface ReactionInput {
-  text: string
-  wake: boolean
-}
-
 /**
  * The input a session gets for reactions just set on one of its messages, or `undefined`
  * when none of them is in the table.
@@ -89,17 +64,12 @@ export interface ReactionInput {
 export function reactionInput(
   emoji: readonly string[],
   messageText: string | null,
-): ReactionInput | undefined {
-  const known = emoji.flatMap(raw => {
+): string | undefined {
+  const said = emoji.flatMap(raw => {
     const base = baseEmoji(raw)
-    const entry = REACTIONS.get(base)
-    return entry ? [{ base, ...entry }] : []
+    const meaning = REACTIONS.get(base)
+    return meaning ? [`${base} "${meaning}"`] : []
   })
-  if (known.length === 0) return undefined
-  const wake = known.some(item => item.wake)
-  const said = known.map(item => `${item.base} "${item.meaning}"`).join(', ')
-  const header = wake
-    ? `[Owner's reaction instead of a text reply: ${said}]`
-    : `[Owner's reaction, no reply expected: ${said}]`
-  return { text: `${header}\nSet on ${quoted(messageText)}`, wake }
+  if (said.length === 0) return undefined
+  return `[Owner's reaction instead of a text reply: ${said.join(', ')}]\nSet on ${quoted(messageText)}`
 }

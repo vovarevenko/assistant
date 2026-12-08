@@ -6,7 +6,12 @@ import type { ReactionType, Update } from 'grammy/types'
 import { Home } from '../src/home.ts'
 import { Limits } from '../src/limits.ts'
 import { Projects } from '../src/projects.ts'
-import { baseEmoji, quoteExcerpt, reactionInput } from '../src/reactions.ts'
+import {
+  baseEmoji,
+  quoteExcerpt,
+  reactionInput,
+  REACTIONS,
+} from '../src/reactions.ts'
 import type { TurnInput } from '../src/sessions/live.ts'
 import { type InboundReaction, Sessions } from '../src/sessions/service.ts'
 import type { SessionRow } from '../src/store.ts'
@@ -71,21 +76,29 @@ test('emoji variants count as the emoji of the table', () => {
   assert.equal(baseEmoji('👍🏽'), '👍')
   assert.equal(baseEmoji('🤷‍♂️'), '🤷')
   assert.equal(baseEmoji('❔'), '❓')
-  assert.equal(baseEmoji('⌛️'), '⏳')
   assert.equal(baseEmoji('😐'), '😐')
+})
+
+test('each emoji of the table has its answer, and the pack groups share one', () => {
+  assert.equal(REACTIONS.get('👌'), REACTIONS.get('🫡'))
+  assert.equal(REACTIONS.get('👌'), REACTIONS.get('😐'))
+  assert.equal(REACTIONS.get('🫠'), REACTIONS.get('🤷'))
+  assert.equal(REACTIONS.get('🙃'), REACTIONS.get('🤷'))
+  assert.notEqual(REACTIONS.get('👍'), REACTIONS.get('👎'))
+  assert.equal(REACTIONS.size, 9)
 })
 
 test('a reaction becomes the owner answer with the message quoted', () => {
   const input = reactionInput(['👍'], 'Deploy?\nOr wait?')
   assert.ok(input)
-  assert.equal(input.wake, true)
-  assert.match(input.text, /^\[Owner's reaction instead of a text reply: 👍/u)
-  assert.ok(input.text.includes('> Deploy?\n> Or wait?'))
+  assert.match(
+    input,
+    /^\[Owner's reaction instead of a text reply: 👍 "yes"\]/u,
+  )
+  assert.ok(input.includes('> Deploy?\n> Or wait?'))
 
-  const thanks = reactionInput(['😘'], 'Done.')
-  assert.equal(thanks?.wake, false)
-  assert.equal(reactionInput(['❤'], 'Done.'), undefined, 'not in the table')
-  assert.ok(reactionInput(['👎'], null)?.text.includes('not kept'))
+  assert.equal(reactionInput(['😘'], 'Done.'), undefined, 'not in the table')
+  assert.ok(reactionInput(['👎'], null)?.includes('not kept'))
 })
 
 test('a long message is quoted by its beginning and its end', () => {
@@ -112,25 +125,6 @@ test('reactions to unknown messages, to own messages and outside the table are i
   assert.equal(sessions.react(on(40, '👍')), false, 'the owner own message')
   assert.equal(sessions.react(on(41, '🔥')), false, 'not in the table')
   assert.equal(dispatched.length, 0)
-})
-
-test('a quiet reaction wakes nobody and opens the next input of the session', async () => {
-  const { sessions, session, dispatched } = await setup()
-  assert.equal(sessions.react(on(41, '⏳')), true)
-  assert.equal(dispatched.length, 0)
-
-  // The real dispatch, with the process replaced by a recorder.
-  const pushed: TurnInput[] = []
-  const real = Object.getPrototypeOf(sessions) as Sessions
-  const internals = sessions as unknown as {
-    spawn: () => { push: (input: TurnInput) => void }
-  }
-  internals.spawn = () => ({ push: input => pushed.push(input) })
-  real.dispatch.call(sessions, session, { text: 'later', origin: 'owner' })
-  real.dispatch.call(sessions, session, { text: 'again', origin: 'owner' })
-  assert.equal(pushed.length, 2)
-  assert.match(pushed[0]?.text ?? '', /no reply expected: ⏳[\s\S]*\n\nlater$/u)
-  assert.equal(pushed[1]?.text, 'again', 'a note is delivered once')
 })
 
 function reactionUpdate(

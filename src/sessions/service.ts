@@ -141,8 +141,6 @@ export class Sessions {
   private readonly reports = new Map<string, TaskReport>()
   private readonly retried = new Set<string>()
   private readonly restartAfterTurn = new Set<string>()
-  /** Reactions that did not wake a session; they open its next input. */
-  private readonly notes = new Map<string, string[]>()
   private draftSequence = Math.floor(Math.random() * 1_000_000) + 1
   private toolFactory: ToolFactory = () => ({})
 
@@ -207,16 +205,9 @@ export class Sessions {
     if (bound?.role !== 'assistant') return false
     const session = this.store.getSession(bound.session_id)
     if (!session) return false
-    const input = reactionInput(reaction.emoji, bound.text)
-    if (!input) return false
-    if (input.wake) {
-      this.dispatch(session, { text: input.text, origin: 'owner' })
-    } else {
-      this.notes.set(session.id, [
-        ...(this.notes.get(session.id) ?? []),
-        input.text,
-      ])
-    }
+    const text = reactionInput(reaction.emoji, bound.text)
+    if (!text) return false
+    this.dispatch(session, { text, origin: 'owner' })
     return true
   }
 
@@ -276,12 +267,7 @@ export class Sessions {
   // --- Turns ------------------------------------------------------------------------------
 
   /** Hands an input to a session, starting its process when needed. */
-  dispatch(session: SessionRow, next: TurnInput): void {
-    const notes = this.notes.get(session.id)
-    this.notes.delete(session.id)
-    const input = notes
-      ? { ...next, text: [...notes, next.text].join('\n\n') }
-      : next
+  dispatch(session: SessionRow, input: TurnInput): void {
     const live = this.live.get(session.id)
     if (live && !live.isClosed) {
       live.push(input)
@@ -826,7 +812,6 @@ export class Sessions {
     this.live.get(session.id)?.close()
     this.live.delete(session.id)
     this.reports.delete(session.id)
-    this.notes.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
       await this.transport
