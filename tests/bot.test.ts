@@ -10,7 +10,7 @@ import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
 import {
   attachHandlers,
-  CLEAR_REQUEST,
+  CLEANUP_REQUEST,
   createBot,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
@@ -188,21 +188,21 @@ test('a restart is reported to a session only when a deploy from that session ca
   )
 })
 
-/** `/clear` from the primary account, in a thread when one is given. */
-function clearCommand(threadId?: number): Update {
+/** `/cleanup` from the primary account, in a thread when one is given. */
+function cleanupCommand(threadId?: number): Update {
   const update = message(
     PRIMARY_ID,
     { id: PRIMARY_ID, type: 'private' },
-    '/clear',
+    '/cleanup',
   )
   if (update.message) {
-    update.message.entities = [{ type: 'bot_command', offset: 0, length: 6 }]
+    update.message.entities = [{ type: 'bot_command', offset: 0, length: 8 }]
     if (threadId !== undefined) update.message.message_thread_id = threadId
   }
   return update
 }
 
-test('/clear reaches the assistant rephrased, and is refused in a project thread', async () => {
+test('/cleanup reaches the assistant rephrased, and is refused in a project thread', async () => {
   const config = testConfig()
   const store = new Store(':memory:')
   const home = new Home(config)
@@ -238,14 +238,14 @@ test('/clear reaches the assistant rephrased, and is refused in a project thread
     chatId: PRIMARY_ID,
     threadId: 9,
   })
-  await bot.handleUpdate(clearCommand())
-  assert.deepEqual(received, [CLEAR_REQUEST])
+  await bot.handleUpdate(cleanupCommand())
+  assert.deepEqual(received, [CLEANUP_REQUEST])
   assert.ok(
-    !CLEAR_REQUEST.startsWith('/'),
-    'a leading slash would make Claude Code run its own /clear',
+    !CLEANUP_REQUEST.startsWith('/'),
+    'a leading slash would make Claude Code take it for a command',
   )
 
-  await bot.handleUpdate(clearCommand(9))
+  await bot.handleUpdate(cleanupCommand(9))
   assert.equal(received.length, 1)
-  assert.equal(transport.sent.at(-1)?.markdown, t('clear.notAssistant'))
+  assert.equal(transport.sent.at(-1)?.markdown, t('cleanup.notAssistant'))
 })

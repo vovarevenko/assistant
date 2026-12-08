@@ -27,16 +27,16 @@ const COMMANDS = [
   'fork',
   'pin',
   'delete',
-  'clear',
+  'cleanup',
   'status',
 ] as const
 
 /**
- * What `/clear` hands to the assistant. Passed on as typed, the command would reach Claude
- * Code as its own `/clear` and wipe the conversation instead of cleaning up sessions.
+ * What `/cleanup` hands to the assistant. A text that starts with a slash would reach Claude
+ * Code as a command of its own, so the request is put into words.
  */
-export const CLEAR_REQUEST =
-  'The owner sent the /clear command: clean up the open sessions following the `clear` skill.'
+export const CLEANUP_REQUEST =
+  'The owner sent the /cleanup command: clean up the open sessions following the `cleanup` skill.'
 
 /** The command menu. Built on demand: the language of the texts is chosen at startup. */
 function commandMenu(): { command: string; description: string }[] {
@@ -367,14 +367,14 @@ export function attachHandlers(
     return undefined
   })
 
-  bot.command('clear', async ctx => {
+  bot.command('cleanup', async ctx => {
     const message = ref(ctx)
     if (!message) return undefined
     const current = sessions.sessionOf(message)
     if (current && current.kind !== 'assistant') {
-      return answer(ctx, t('clear.notAssistant'))
+      return answer(ctx, t('cleanup.notAssistant'))
     }
-    await sessions.receive({ ...message, text: CLEAR_REQUEST })
+    await sessions.receive({ ...message, text: CLEANUP_REQUEST })
     return undefined
   })
 
