@@ -540,7 +540,12 @@ export class Sessions {
     const verdict =
       session.kind === 'assistant'
         ? classifyAssistantCall(toolName, input)
-        : classifyExecutorCall(toolName, input, this.config.executor.sandbox)
+        : classifyExecutorCall(
+            toolName,
+            input,
+            this.config.executor.sandbox,
+            session.cwd,
+          )
     if (verdict === 'allow') return { behavior: 'allow', updatedInput: input }
     const target =
       this.target(session) ?? (await this.backgroundTarget(this.primaryChat))

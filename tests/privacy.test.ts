@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import type { Update } from 'grammy/types'
@@ -306,6 +309,52 @@ test('an executor leaves the sandbox on its own only for plain repository-setup 
       false,
     ),
     'allow',
+  )
+})
+
+test('git -C passes on its own only with an absolute path inside the project', () => {
+  const root = mkdtempSync(join(tmpdir(), 'assistant-git-c-'))
+  const project = join(root, 'blog')
+  const worktree = join(project, '.claude', 'worktrees', 'fix')
+  const elsewhere = join(root, 'other')
+  mkdirSync(worktree, { recursive: true })
+  mkdirSync(elsewhere)
+  symlinkSync(elsewhere, join(project, 'escape'))
+  const inProject = (command: string) =>
+    classifyExecutorCall(
+      'Bash',
+      { command, dangerouslyDisableSandbox: true },
+      true,
+      project,
+    )
+
+  for (const command of [
+    `git -C ${project} worktree add .worktrees/mobile -b mobile`,
+    `git -C ${worktree} push origin HEAD:dev`,
+    `git -C ${project} branch -D mobile`,
+    `git -C ${worktree}/../.. remote -v`,
+  ]) {
+    assert.equal(inProject(command), 'allow', command)
+  }
+  for (const command of [
+    `git -C ${elsewhere} push origin dev`,
+    `git -C ${project}/escape push origin dev`,
+    `git -C ${project}/.. push origin dev`,
+    `git -C ${join(project, 'missing')} init`,
+    'git -C blog push origin dev',
+    'git -C ~/blog push origin dev',
+    `git -C "${project}" push origin dev`,
+    `git -C ${project} -C ${elsewhere} push origin dev`,
+    `git -C ${project} commit -m x`,
+    `git -C ${project} push --receive-pack=evil origin dev`,
+    `cd ${project} && git push origin dev`,
+  ]) {
+    assert.equal(inProject(command), 'ask', command)
+  }
+  assert.equal(
+    unsandboxed(`git -C ${project} push origin dev`),
+    'ask',
+    'without a project folder there is nothing to compare the path with',
   )
 })
 

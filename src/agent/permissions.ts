@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs'
+import { isAbsolute, sep } from 'node:path'
+
 import { t } from '../texts.ts'
 
 /**
@@ -52,25 +55,58 @@ function leavesSandbox(input: Record<string, unknown>): boolean {
 }
 
 const SHELL_SYNTAX = /[;&|<>`$(){}\\\n]/
+/** A setup subcommand, optionally run in another folder with a single `-C <path>`. */
 const REPOSITORY_SETUP =
-  /^git\s+(init|clone|remote|worktree|push|branch|config)(\s|$)/
+  /^git\s+(?:-C\s+(\S+)\s+)?(?:init|clone|remote|worktree|push|branch|config)(?:\s|$)/
+/** Characters of a `-C` path the shell takes as they are: no `~`, quotes or globs to expand. */
+const PLAIN_PATH = /^[\w./@+-]+$/
 /** Options and settings through which git can be made to run another program. */
-const GIT_CODE_EXECUTION =
-  /(^|\s)(-c|--config-env|--exec|--upload-pack|--receive-pack|--global|--system)(\s|=|$)|ext::|core\.|alias\.|credential\.|\.helper|filter\.|hooksPath/i
+const GIT_CODE_EXECUTION_OPTION =
+  /(^|\s)(-c|--config-env|--exec|--upload-pack|--receive-pack|--global|--system)(\s|=|$)/
+/** Settings are case-insensitive in git; options are not, and `-C` is not `-c`. */
+const GIT_CODE_EXECUTION_SETTING =
+  /ext::|core\.|alias\.|credential\.|\.helper|filter\.|hooksPath/i
+
+/** True when `path` is the project folder or lies inside it, symbolic links followed. */
+function insideProject(path: string, projectDir: string): boolean {
+  try {
+    const root = realpathSync(projectDir)
+    const target = realpathSync(path)
+    return target === root || target.startsWith(`${root}${sep}`)
+  } catch {
+    return false
+  }
+}
 
 /**
  * The sandbox protects `.git/config` and the `.git` folder itself, so the git commands
  * that set a repository up (init, clone, remote, worktree, push -u, local config) cannot
  * run inside it. They are routine and stay inside the project, so an executor may run
  * them without the owner — but only as one plain command: no chaining, no substitution,
- * and none of the options through which git executes other programs.
+ * and none of the options through which git executes other programs. `git -C <path>`
+ * passes only with an absolute path inside `projectDir`: elsewhere it would act on a
+ * repository that is not the project's.
  */
-export function isRepositorySetupCommand(command: string): boolean {
+export function isRepositorySetupCommand(
+  command: string,
+  projectDir?: string,
+): boolean {
   const text = command.trim()
+  const match = REPOSITORY_SETUP.exec(text)
+  if (
+    !match ||
+    SHELL_SYNTAX.test(text) ||
+    GIT_CODE_EXECUTION_OPTION.test(text) ||
+    GIT_CODE_EXECUTION_SETTING.test(text)
+  )
+    return false
+  const folder = match[1]
+  if (folder === undefined) return true
   return (
-    REPOSITORY_SETUP.test(text) &&
-    !SHELL_SYNTAX.test(text) &&
-    !GIT_CODE_EXECUTION.test(text)
+    projectDir !== undefined &&
+    PLAIN_PATH.test(folder) &&
+    isAbsolute(folder) &&
+    insideProject(folder, projectDir)
   )
 }
 
@@ -95,18 +131,20 @@ export function classifyAssistantCall(
 /**
  * Policy for the executor profile. With the sandbox switched off in the configuration,
  * the unix user boundary is the only guard, and shell commands are not held back.
+ * `projectDir` is the folder of the session's project.
  */
 export function classifyExecutorCall(
   toolName: string,
   input: Record<string, unknown> = {},
   sandbox = true,
+  projectDir?: string,
 ): Verdict {
   const mcp = mcpParts(toolName)
   if (mcp) return mcp.server === 'bridge' ? 'allow' : 'ask'
   if (toolName === 'Bash') {
     if (!sandbox || !leavesSandbox(input)) return 'allow'
     return typeof input.command === 'string' &&
-      isRepositorySetupCommand(input.command)
+      isRepositorySetupCommand(input.command, projectDir)
       ? 'allow'
       : 'ask'
   }
