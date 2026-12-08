@@ -25,6 +25,12 @@ const BASE_DOMAINS = [
 /** Environment variables that sandboxed commands never see. */
 export const SANDBOX_HIDDEN_VARIABLES = ['CLAUDE_CODE_OAUTH_TOKEN']
 
+/**
+ * Commits carry no trailer: the `commit` skill forbids them, and without this setting
+ * Claude Code's own instructions ask for a `Co-Authored-By` line in every commit message.
+ */
+const ATTRIBUTION = { commit: '' }
+
 /** Permission rules address absolute paths with a leading double slash. */
 const absolute = (path: string) => `/${path}`
 
@@ -65,6 +71,7 @@ export function assistantSettings(config: Config): Record<string, unknown> {
   return {
     // Assistant transcripts are deleted by the gateway when a session expires, not by age.
     cleanupPeriodDays: 365,
+    attribution: ATTRIBUTION,
     permissions: {
       deny: secrets.flatMap(path => [
         `Read(${absolute(path)})`,
@@ -91,6 +98,7 @@ export function executorSettings(config: Config): Record<string, unknown> {
   return {
     // Executor transcripts belong to another unix user, so Claude Code expires them itself.
     cleanupPeriodDays: Math.max(30, config.sessions.ttlDays * 2),
+    attribution: ATTRIBUTION,
     permissions: {
       deny: [
         'Read(//proc/**)',

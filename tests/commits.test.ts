@@ -3,7 +3,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
+import { assistantSettings, executorSettings } from '../src/agent/settings.ts'
 import { ROOT_DIR } from '../src/config.ts'
+import { testConfig } from './helpers.ts'
 
 const PLUGIN = join(ROOT_DIR, 'plugin-git')
 
@@ -42,5 +44,15 @@ test('the files the commit skill points to are there', () => {
   assert.ok(links.length > 0, 'the skill keeps its recipes in references/')
   for (const link of links) {
     assert.ok(existsSync(join(skill, link)), `${link} is missing`)
+  }
+})
+
+test('no profile signs its commits', () => {
+  const config = testConfig()
+  for (const settings of [
+    assistantSettings(config),
+    executorSettings(config),
+  ]) {
+    assert.deepEqual(settings.attribution, { commit: '' })
   }
 })
