@@ -2,8 +2,8 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { autoRetry } from '@grammyjs/auto-retry'
-import { Bot, type Context } from 'grammy'
-import type { Message } from 'grammy/types'
+import { type Api, Bot, type Context } from 'grammy'
+import type { Message, ReactionType } from 'grammy/types'
 
 import type { Config } from '../config.ts'
 import { logger } from '../log.ts'
@@ -233,6 +233,71 @@ function ref(ctx: Context): InboundMessage | undefined {
   }
 }
 
+function reactionKey(reaction: ReactionType): string {
+  switch (reaction.type) {
+    case 'emoji':
+      return `emoji:${reaction.emoji}`
+    case 'custom_emoji':
+      return `custom:${reaction.custom_emoji_id}`
+    default:
+      return reaction.type
+  }
+}
+
+/** Reactions present in `now` and absent `before`: a removed reaction says nothing. */
+export function addedReactions(
+  before: readonly ReactionType[],
+  now: readonly ReactionType[],
+): ReactionType[] {
+  const old = new Set(before.map(reactionKey))
+  return now.filter(reaction => !old.has(reactionKey(reaction)))
+}
+
+/**
+ * Turns reactions into plain emoji. A custom emoji from a pack stands for an ordinary one,
+ * which Telegram tells through its sticker; the answers are cached for the life of the process.
+ */
+export class ReactionEmoji {
+  private readonly api: Api
+  private readonly custom = new Map<string, string>()
+
+  constructor(api: Api) {
+    this.api = api
+  }
+
+  async resolve(reactions: readonly ReactionType[]): Promise<string[]> {
+    const unknown = [
+      ...new Set(
+        reactions.flatMap(reaction =>
+          reaction.type === 'custom_emoji' &&
+          !this.custom.has(reaction.custom_emoji_id)
+            ? [reaction.custom_emoji_id]
+            : [],
+        ),
+      ),
+    ]
+    if (unknown.length > 0) {
+      try {
+        const stickers = await this.api.getCustomEmojiStickers(unknown)
+        for (const sticker of stickers) {
+          if (sticker.custom_emoji_id && sticker.emoji)
+            this.custom.set(sticker.custom_emoji_id, sticker.emoji)
+        }
+      } catch (error) {
+        log.warn('cannot resolve custom emoji', { error })
+      }
+    }
+    return reactions.flatMap(reaction => {
+      if (reaction.type === 'emoji') return [reaction.emoji]
+      if (reaction.type === 'custom_emoji') {
+        const emoji = this.custom.get(reaction.custom_emoji_id)
+        return emoji ? [emoji] : []
+      }
+      return []
+    })
+  }
+}
+
 /** The text after a command, as in `/new fix the footer`. */
 function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
@@ -309,6 +374,21 @@ export function attachHandlers(
     })
   })
 
+  const reactionEmoji = new ReactionEmoji(bot.api)
+  bot.on('message_reaction', async ctx => {
+    const update = ctx.messageReaction
+    const added = addedReactions(update.old_reaction, update.new_reaction)
+    if (added.length === 0) return
+    const emoji = await reactionEmoji.resolve(added)
+    if (emoji.length === 0) return
+    const taken = sessions.react({
+      chatId: update.chat.id,
+      messageId: update.message_id,
+      emoji,
+    })
+    if (!taken) log.debug('reaction ignored', { emoji })
+  })
+
   bot.on('message', async ctx => {
     const inbound = await toInbound(ctx, config, ctx.message)
     if (inbound) await sessions.receive(inbound)
@@ -340,6 +420,7 @@ export async function runBot(bot: Bot): Promise<void> {
       'message',
       'callback_query',
       'stopped_message_generation',
+      'message_reaction',
     ],
   })
 }

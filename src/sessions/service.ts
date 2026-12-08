@@ -19,6 +19,7 @@ import type { Home } from '../home.ts'
 import type { Limits } from '../limits.ts'
 import { logger } from '../log.ts'
 import type { ProjectCard, Projects } from '../projects.ts'
+import { quoteExcerpt, reactionInput } from '../reactions.ts'
 import type { SessionRow, Store } from '../store.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
@@ -39,6 +40,13 @@ export interface InboundMessage {
   messageId: number
   text: string
   replyToMessageId?: number
+}
+
+/** Reactions the owner has just added to a message: base emoji, custom ones already resolved. */
+export interface InboundReaction {
+  chatId: number
+  messageId: number
+  emoji: string[]
 }
 
 /** What a session working on a task says about the result. */
@@ -133,6 +141,8 @@ export class Sessions {
   private readonly reports = new Map<string, TaskReport>()
   private readonly retried = new Set<string>()
   private readonly restartAfterTurn = new Set<string>()
+  /** Reactions that did not wake a session; they open its next input. */
+  private readonly notes = new Map<string, string[]>()
   private draftSequence = Math.floor(Math.random() * 1_000_000) + 1
   private toolFactory: ToolFactory = () => ({})
 
@@ -185,6 +195,29 @@ export class Sessions {
       claude_uuid: null,
     })
     this.dispatch(session, { text: message.text, origin: 'owner' })
+  }
+
+  /**
+   * Reactions of the owner to a message of a session. They reach only the session that sent
+   * the message and never open a new one. Returns whether the reaction was taken.
+   */
+  react(reaction: InboundReaction): boolean {
+    // A reaction carries no thread, so only a message the gateway bound to a session is traced back.
+    const bound = this.store.findMessage(reaction.chatId, reaction.messageId)
+    if (bound?.role !== 'assistant') return false
+    const session = this.store.getSession(bound.session_id)
+    if (!session) return false
+    const input = reactionInput(reaction.emoji, bound.text)
+    if (!input) return false
+    if (input.wake) {
+      this.dispatch(session, { text: input.text, origin: 'owner' })
+    } else {
+      this.notes.set(session.id, [
+        ...(this.notes.get(session.id) ?? []),
+        input.text,
+      ])
+    }
+    return true
   }
 
   /** The session a message belongs to: by its thread, or, in a chat without threads, by the message it replies to. */
@@ -243,7 +276,12 @@ export class Sessions {
   // --- Turns ------------------------------------------------------------------------------
 
   /** Hands an input to a session, starting its process when needed. */
-  dispatch(session: SessionRow, input: TurnInput): void {
+  dispatch(session: SessionRow, next: TurnInput): void {
+    const notes = this.notes.get(session.id)
+    this.notes.delete(session.id)
+    const input = notes
+      ? { ...next, text: [...notes, next.text].join('\n\n') }
+      : next
     const live = this.live.get(session.id)
     if (live && !live.isClosed) {
       live.push(input)
@@ -451,6 +489,7 @@ export class Sessions {
             session_id: sessionId,
             role: 'assistant',
             claude_uuid: outcome.claudeUuid,
+            text: quoteExcerpt(body),
           })
         }
       } catch (error) {
@@ -785,6 +824,7 @@ export class Sessions {
     this.live.get(session.id)?.close()
     this.live.delete(session.id)
     this.reports.delete(session.id)
+    this.notes.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
       await this.transport

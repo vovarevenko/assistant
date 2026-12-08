@@ -41,6 +41,8 @@ export interface MessageRow {
   role: 'user' | 'assistant'
   /** Claude message uuid of the assistant turn; the fork point for this Telegram message. */
   claude_uuid: string | null
+  /** Excerpt of an assistant message, quoted back to the session when the owner reacts to it. */
+  text: string | null
   created_at: number
 }
 
@@ -122,6 +124,7 @@ const MIGRATIONS: string[] = [
     suppressed INTEGER NOT NULL DEFAULT 0
   );
   `,
+  `ALTER TABLE messages ADD COLUMN text TEXT;`,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -343,17 +346,18 @@ export class Store {
   // --- Telegram message bindings ----------------------------------------------------------
 
   bindMessage(
-    row: Omit<MessageRow, 'created_at'>,
+    row: Omit<MessageRow, 'created_at' | 'text'> & { text?: string | null },
     now: number = Date.now(),
   ): void {
     this.run(
-      `INSERT OR REPLACE INTO messages (chat_id, message_id, session_id, role, claude_uuid, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT OR REPLACE INTO messages (chat_id, message_id, session_id, role, claude_uuid, text, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       row.chat_id,
       row.message_id,
       row.session_id,
       row.role,
       row.claude_uuid,
+      row.text ?? null,
       now,
     )
   }

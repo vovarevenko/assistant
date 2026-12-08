@@ -15,6 +15,7 @@ export function senderId(update: Update): number | undefined {
     update.message?.from.id ??
     update.edited_message?.from.id ??
     update.callback_query?.from.id ??
+    update.message_reaction?.user?.id ??
     update.stopped_message_generation?.chat.id
   )
 }
@@ -23,7 +24,8 @@ function sender(update: Update): User | undefined {
   return (
     update.message?.from ??
     update.edited_message?.from ??
-    update.callback_query?.from
+    update.callback_query?.from ??
+    update.message_reaction?.user
   )
 }
 
@@ -75,7 +77,10 @@ export function describeStranger(
   const user = sender(update)
   const message =
     update.message ?? update.edited_message ?? update.callback_query?.message
-  const chat = message?.chat ?? update.stopped_message_generation?.chat
+  const chat =
+    message?.chat ??
+    update.message_reaction?.chat ??
+    update.stopped_message_generation?.chat
   const name = user
     ? [user.first_name, user.last_name].filter(Boolean).join(' ')
     : ''
