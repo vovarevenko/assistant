@@ -220,7 +220,7 @@ sudo /opt/assistant/scripts/bootstrap.sh
 - создаёт `/var/lib/assistant` (данные шлюза, доступны только ему) и `/srv/workspace` (папки проектов и входящие);
 - разрешает шлюзу запускать процессы от `executor` через единственный файл-запускатель;
 - ставит зависимости и службу `assistant` (включена, но не запущена);
-- создаёт `/opt/assistant/.env` из примера и проверяет, что песочница запускается.
+- создаёт `/opt/assistant/.env` из примера и проверяет, что песочница запускается; в Ubuntu при необходимости заменяет профиль AppArmor для bubblewrap (см. «Песочница не запускается»).
 
 Скрипт добавляет вас в группу `workspace`, чтобы вы могли класть большие файлы во входящие. Группа применится после нового входа: выйдите из SSH и зайдите снова.
 
@@ -447,25 +447,22 @@ sudo /opt/assistant/scripts/ctl backup /var/backups/assistant
 **Песочница не запускается.** `ctl doctor` сообщит об этом. Проверьте вручную:
 
 ```bash
-sudo -u executor bwrap --ro-bind / / true && echo OK
+sudo -u executor bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid -- unshare --user --map-root-user true && echo OK
 ```
 
-Если команда падает с `setting up uid map: Permission denied`, AppArmor запрещает bubblewrap создавать пространства имён. Разрешите их для него отдельным профилем:
+Команда повторяет то, что делает песочница Claude Code: запускает bubblewrap, а внутри него создаёт ещё одно пространство имён пользователя.
+
+Если она падает с `setting up uid map: Permission denied` или `write failed /proc/self/uid_map: Operation not permitted`, а команды в песочнице — с `apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted…)`, мешает AppArmor. В Ubuntu профиль `bwrap-userns-restrict` разрешает bubblewrap создать пространство имён, но отнимает права у всего, что тот запускает, а песочнице они нужны внутри. `bootstrap.sh` заменяет этот профиль сам; вручную это делается так:
 
 ```bash
+sudo mkdir -p /etc/apparmor.d/disable
 sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/bwrap-userns-restrict
 sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict 2>/dev/null || true
-sudo tee /etc/apparmor.d/bwrap-unconfined >/dev/null <<'EOF'
-abi <abi/4.0>,
-include <tunables/global>
-
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
-  userns,
-  include if exists <local/bwrap-unconfined>
-}
-EOF
+sudo install -m 644 /opt/assistant/deploy/apparmor/bwrap-unconfined /etc/apparmor.d/bwrap-unconfined
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-unconfined
 ```
+
+Перезапускать службу не нужно: профиль действует на следующий запуск bubblewrap. Ссылка в `disable/` не даёт стандартному профилю вернуться после перезагрузки. Цена исправления: любой пользователь сервера получает через bubblewrap пространства имён с правами внутри них, как в Ubuntu до 23.10. Отключать ограничение для всей системы (`kernel.apparmor_restrict_unprivileged_userns=0`) не нужно.
 
 Крайняя мера — `SANDBOX=off` в `.env`: тогда код проектов от личных данных отделяют только права пользователя `executor`.
 

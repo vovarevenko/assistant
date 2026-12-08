@@ -1,0 +1,14 @@
+# Installed by scripts/bootstrap.sh as /etc/apparmor.d/bwrap-unconfined, in place of Ubuntu's
+# bwrap-userns-restrict. That stock profile lets bwrap create a user namespace but strips
+# capabilities from everything bwrap starts. Claude Code's sandbox runs a helper inside bwrap
+# that creates one more user namespace and needs those capabilities there, so with the stock
+# profile no sandboxed command starts. The helper itself forbids the sandboxed command to
+# create further namespaces.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap-unconfined>
+}

@@ -9,7 +9,8 @@
 #   - creates the two unix users (the gateway and the executor) and their shared group;
 #   - creates the data and workspace directories with the right owners;
 #   - allows the gateway to start processes as the executor through one launcher;
-#   - installs dependencies and the systemd unit (enabled, not started).
+#   - installs dependencies and the systemd unit (enabled, not started);
+#   - on Ubuntu, replaces the AppArmor profile for bwrap if it keeps the sandbox from starting.
 set -euo pipefail
 
 # shellcheck source=scripts/lib.sh
@@ -137,8 +138,23 @@ systemctl daemon-reload
 systemctl enable assistant.service >/dev/null
 
 step "Sandbox check"
+# Claude Code's sandbox starts bwrap, and inside it a helper that creates one more user namespace.
+# `unshare` stands in for that helper.
+sandbox_works() {
+  as_user "$1" bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid \
+    -- unshare --user --map-root-user true 2>/dev/null
+}
+if ! sandbox_works "$EXECUTOR_USER" && [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+  # Ubuntu's stock profile strips capabilities from everything bwrap starts; see the profile we install.
+  say "Replacing the AppArmor profile bwrap-userns-restrict with $ROOT/deploy/apparmor/bwrap-unconfined"
+  mkdir -p /etc/apparmor.d/disable
+  ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/bwrap-userns-restrict
+  apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict 2>/dev/null || true
+  install -m 644 "$ROOT/deploy/apparmor/bwrap-unconfined" /etc/apparmor.d/bwrap-unconfined
+  apparmor_parser -r /etc/apparmor.d/bwrap-unconfined
+fi
 for user in "$GATEWAY_USER" "$EXECUTOR_USER"; do
-  if as_user "$user" bwrap --ro-bind / / true 2>/dev/null; then
+  if sandbox_works "$user"; then
     say "bubblewrap runs as user $user"
   else
     say "WARNING: bubblewrap does not run as user $user. See the sandbox troubleshooting section of README.md."

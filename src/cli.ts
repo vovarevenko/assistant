@@ -117,8 +117,23 @@ function checks(config: Config): Check[] {
       required: true,
       run: async () => {
         await exec('socat', ['-V'])
-        await exec('bwrap', ['--ro-bind', '/', '/', 'true'])
-        return 'bwrap runs as the current user'
+        // Claude Code's sandbox creates one more user namespace inside bwrap; `unshare` stands in for it.
+        await exec('bwrap', [
+          '--ro-bind',
+          '/',
+          '/',
+          '--dev',
+          '/dev',
+          '--proc',
+          '/proc',
+          '--unshare-pid',
+          '--',
+          'unshare',
+          '--user',
+          '--map-root-user',
+          'true',
+        ])
+        return 'bwrap and a user namespace inside it run as the current user'
       },
     })
   }
