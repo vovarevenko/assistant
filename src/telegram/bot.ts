@@ -60,6 +60,9 @@ export function createBot(deps: BotDeps): Bot {
 
   bot.use(async (ctx, next) => {
     const id = senderId(ctx.update)
+    // Service messages about the bot's own actions (forum topic created or edited, pinned
+    // message) come from the bot itself: not a stranger, and nothing for the handlers.
+    if (id !== undefined && id === ctx.me.id) return
     if (id !== undefined && allowed.has(id)) {
       // The assistant talks to the owner in private only; the owner's messages elsewhere are not for it.
       if (!ctx.chat || ctx.chat.type === 'private') await next()

@@ -85,6 +85,29 @@ test('a message from an unknown account never reaches the handlers and is report
   )
 })
 
+test('a service message from the bot itself is dropped silently, while another bot is still reported', async () => {
+  const { bot, calls, reachedHandlers } = recordingBot()
+  const own = message(555, { id: PRIMARY_ID, type: 'private' }, '')
+  const ownMessage = own.message
+  assert.ok(ownMessage)
+  ownMessage.from = {
+    id: bot.botInfo.id,
+    is_bot: true,
+    first_name: 'Bot',
+    username: 'test_bot',
+  }
+  delete ownMessage.text
+  await bot.handleUpdate(own)
+  assert.equal(reachedHandlers(), 0)
+  assert.equal(calls.length, 0)
+
+  const other = message(777, { id: PRIMARY_ID, type: 'private' }, 'hi')
+  assert.ok(other.message?.from)
+  other.message.from.is_bot = true
+  await bot.handleUpdate(other)
+  assert.equal(calls.length, 1)
+})
+
 test('repeated messages from the same unknown account do not flood the owner', async () => {
   const { bot, calls } = recordingBot()
   for (let i = 0; i < 5; i += 1) {
