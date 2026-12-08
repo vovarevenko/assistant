@@ -27,8 +27,16 @@ const COMMANDS = [
   'fork',
   'pin',
   'delete',
+  'clear',
   'status',
 ] as const
+
+/**
+ * What `/clear` hands to the assistant. Passed on as typed, the command would reach Claude
+ * Code as its own `/clear` and wipe the conversation instead of cleaning up sessions.
+ */
+export const CLEAR_REQUEST =
+  'The owner sent the /clear command: clean up the open sessions following the `clear` skill.'
 
 /** The command menu. Built on demand: the language of the texts is chosen at startup. */
 function commandMenu(): { command: string; description: string }[] {
@@ -356,6 +364,17 @@ export function attachHandlers(
     await sessions.remove(session)
     // In a chat without threads there is no topic to disappear, so confirm in words.
     if (session.thread_id === null) await answer(ctx, t('delete.done'))
+    return undefined
+  })
+
+  bot.command('clear', async ctx => {
+    const message = ref(ctx)
+    if (!message) return undefined
+    const current = sessions.sessionOf(message)
+    if (current && current.kind !== 'assistant') {
+      return answer(ctx, t('clear.notAssistant'))
+    }
+    await sessions.receive({ ...message, text: CLEAR_REQUEST })
     return undefined
   })
 

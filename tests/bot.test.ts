@@ -8,7 +8,12 @@ import { Limits } from '../src/limits.ts'
 import { Projects } from '../src/projects.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
-import { createBot } from '../src/telegram/bot.ts'
+import {
+  attachHandlers,
+  CLEAR_REQUEST,
+  createBot,
+} from '../src/telegram/bot.ts'
+import { t } from '../src/texts.ts'
 import { FakeTransport, PRIMARY_ID, SECOND_ID, testConfig } from './helpers.ts'
 
 interface ApiCall {
@@ -181,4 +186,66 @@ test('a restart is reported to a session only when a deploy from that session ca
     undefined,
     'the mark is cleared either way',
   )
+})
+
+/** `/clear` from the primary account, in a thread when one is given. */
+function clearCommand(threadId?: number): Update {
+  const update = message(
+    PRIMARY_ID,
+    { id: PRIMARY_ID, type: 'private' },
+    '/clear',
+  )
+  if (update.message) {
+    update.message.entities = [{ type: 'bot_command', offset: 0, length: 6 }]
+    if (threadId !== undefined) update.message.message_thread_id = threadId
+  }
+  return update
+}
+
+test('/clear reaches the assistant rephrased, and is refused in a project thread', async () => {
+  const config = testConfig()
+  const store = new Store(':memory:')
+  const home = new Home(config)
+  await home.ensure()
+  const transport = new FakeTransport()
+  const sessions = new Sessions({
+    config,
+    store,
+    transport,
+    limits: new Limits(store),
+    home,
+    projects: new Projects(config),
+    connectors: [],
+  })
+  const received: string[] = []
+  sessions.receive = inbound => {
+    received.push(inbound.text)
+    return Promise.resolve()
+  }
+  const bot = createBot({ config, store })
+  bot.botInfo = {
+    id: 1,
+    is_bot: true,
+    first_name: 'Bot',
+    username: 'test_bot',
+  } as typeof bot.botInfo
+  bot.api.config.use(() => Promise.resolve({ ok: true, result: true } as never))
+  attachHandlers(bot, config, sessions)
+  store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    chatId: PRIMARY_ID,
+    threadId: 9,
+  })
+  await bot.handleUpdate(clearCommand())
+  assert.deepEqual(received, [CLEAR_REQUEST])
+  assert.ok(
+    !CLEAR_REQUEST.startsWith('/'),
+    'a leading slash would make Claude Code run its own /clear',
+  )
+
+  await bot.handleUpdate(clearCommand(9))
+  assert.equal(received.length, 1)
+  assert.equal(transport.sent.at(-1)?.markdown, t('clear.notAssistant'))
 })
