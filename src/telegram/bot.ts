@@ -6,11 +6,14 @@ import { type Api, Bot, type Context } from 'grammy'
 import type { Message, ReactionType } from 'grammy/types'
 
 import type { Config } from '../config.ts'
+import { type Deployer, runTracked } from '../deploy.ts'
 import { logger } from '../log.ts'
+import type { Projects } from '../projects.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
 import { t } from '../texts.ts'
+import type { ChatTarget } from '../transport.ts'
 import { describeStranger, senderId } from './access.ts'
 
 const log = logger('bot')
@@ -21,15 +24,19 @@ const DOWNLOAD_LIMIT = 20 * 1024 * 1024
 const STRANGER_QUIET_MS = 10 * 60_000
 
 const COMMANDS = [
+  'deploy',
+  'cleanup',
   'sessions',
   'new',
   'stop',
   'fork',
   'pin',
   'delete',
-  'cleanup',
   'status',
 ] as const
+
+/** Callback payload prefix of the project buttons of `/deploy`. */
+export const DEPLOY_PREFIX = 'dp'
 
 /**
  * What `/cleanup` hands to the assistant. A text that starts with a slash would reach Claude
@@ -314,11 +321,31 @@ function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
 }
 
+/** What `/deploy` needs besides the sessions. */
+export interface DeployDeps {
+  projects: Projects
+  deployer: Deployer
+}
+
+/** Output of a deploy command as a message: fenced, and with no fence of its own inside. */
+function deployOutput(output: string): string {
+  const text = output.trim().replaceAll('```', "'''")
+  return text ? `\n\n\`\`\`\n${text}\n\`\`\`` : ''
+}
+
+/** Lets a promise run on its own: a failure goes to the log. */
+function inBackground(work: Promise<unknown>): void {
+  work.catch((error: unknown) => {
+    log.error('deploy failed', { error })
+  })
+}
+
 /** Attaches commands and message handlers. Handlers return at once: a turn runs in the background. */
 export function attachHandlers(
   bot: Bot,
   config: Config,
   sessions: Sessions,
+  deploys: DeployDeps,
 ): void {
   const answer = (ctx: Context, markdown: string) => {
     const message = ctx.message
@@ -378,8 +405,80 @@ export function attachHandlers(
     return undefined
   })
 
+  // Polling handles updates one by one, so a deploy waiting for its confirmation button
+  // must not hold the handler: the press of that button is the next update.
+  const deploying = new Set<string>()
+  const deploy = async (
+    target: ChatTarget,
+    slug: string,
+    origin: string | undefined,
+  ) => {
+    const card = deploys.projects.get(slug)
+    if (!card) return sessions.send(target, t('deploy.unknown', { slug }))
+    const command = card.deploy
+    if (!command)
+      return sessions.send(target, t('deploy.noCommand', { project: slug }))
+    const allowed = await sessions.approvals.request(
+      target,
+      t('deploy.confirm', { project: slug, command }),
+      new AbortController().signal,
+    )
+    if (!allowed) return undefined
+    if (deploying.has(slug))
+      return sessions.send(target, t('deploy.busy', { project: slug }))
+    deploying.add(slug)
+    try {
+      const result = await runTracked(deploys.deployer, sessions, card, origin)
+      const headline = !result.finished
+        ? t('deploy.running', { project: slug, log: result.logPath })
+        : result.code === 0
+          ? t('deploy.done', { project: slug })
+          : t('deploy.failed', {
+              project: slug,
+              code: String(result.code ?? '?'),
+            })
+      await sessions.send(target, `${headline}${deployOutput(result.output)}`)
+      return undefined
+    } finally {
+      deploying.delete(slug)
+    }
+  }
+  bot.command('deploy', async ctx => {
+    const message = ref(ctx)
+    if (!message) return undefined
+    const session = sessions.sessionOf(message)
+    const slug = commandText(ctx) || session?.project
+    if (slug) {
+      inBackground(deploy(message, slug, session?.id))
+      return undefined
+    }
+    const candidates = deploys.projects.list().filter(card => card.deploy)
+    if (candidates.length === 0) return answer(ctx, t('deploy.none'))
+    return sessions.send(message, t('deploy.choose'), {
+      buttons: candidates.map(card => [
+        { text: card.title, data: `${DEPLOY_PREFIX}:${card.slug}` },
+      ]),
+    })
+  })
+
   bot.on('callback_query:data', async ctx => {
     const [prefix, id, decision] = ctx.callbackQuery.data.split(':')
+    if (prefix === DEPLOY_PREFIX && id) {
+      await ctx.answerCallbackQuery()
+      const origin = ctx.callbackQuery.message
+      if (!origin) return
+      // The list has done its job; a second press would only ask again.
+      await ctx.editMessageReplyMarkup().catch((error: unknown) => {
+        log.debug('cannot remove the project buttons', { error })
+      })
+      const target = {
+        chatId: origin.chat.id,
+        threadId:
+          'message_thread_id' in origin ? origin.message_thread_id : undefined,
+      }
+      inBackground(deploy(target, id, sessions.sessionOf(target)?.id))
+      return
+    }
     const text =
       prefix === APPROVAL_PREFIX && id
         ? sessions.approvals.settle(id, decision === 'y')

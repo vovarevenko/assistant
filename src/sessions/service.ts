@@ -23,7 +23,7 @@ import { quoteExcerpt, reactionInput } from '../reactions.ts'
 import type { SessionRow, Store } from '../store.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
-import type { ChatTarget, Transport } from '../transport.ts'
+import type { ChatTarget, SendOptions, Transport } from '../transport.ts'
 import { Approvals } from './approvals.ts'
 import {
   LiveSession,
@@ -837,7 +837,7 @@ export class Sessions {
   async send(
     target: ChatTarget,
     markdown: string,
-    options: { silent?: boolean } = {},
+    options: SendOptions = {},
   ): Promise<void> {
     await this.transport
       .send(target, markdown, options)
@@ -923,7 +923,7 @@ export class Sessions {
     const session = sessionId ? this.store.getSession(sessionId) : undefined
     if (typeof session?.chat_id !== 'number') return false
     this.dispatch(session, {
-      text: `${GATEWAY_EVENT}\nThe deploy you started restarted the gateway and cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`,
+      text: `${GATEWAY_EVENT}\nA deploy started in this conversation restarted the gateway, which may have cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`,
       origin: 'assistant',
     })
     return true

@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import type { ReactionType, Update } from 'grammy/types'
 
+import { Deployer } from '../src/deploy.ts'
 import { Home } from '../src/home.ts'
 import { Limits } from '../src/limits.ts'
 import { Projects } from '../src/projects.ts'
@@ -177,7 +178,10 @@ test('only reactions just added count, and a custom emoji counts as its base emo
       return true
     },
   } as unknown as Sessions
-  attachHandlers(bot, config, sessions)
+  attachHandlers(bot, config, sessions, {
+    projects: new Projects(config),
+    deployer: new Deployer(config),
+  })
 
   await bot.handleUpdate(reactionUpdate([], [custom], 1))
   await bot.handleUpdate(reactionUpdate([custom], [], 2))

@@ -106,7 +106,7 @@ async function main(): Promise<void> {
       session,
     ),
   )
-  attachHandlers(bot, config, sessions)
+  attachHandlers(bot, config, sessions, { projects, deployer })
 
   const installUrl = `${config.http.baseUrl}/linear/oauth/start`
   const http = startHttp({
