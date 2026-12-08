@@ -13,6 +13,7 @@ import { SessionError, Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
 import { splitText } from '../src/telegram/transport.ts'
 import { t } from '../src/texts.ts'
+import { sessionCard } from '../src/tools.ts'
 import { FakeTransport, PRIMARY_ID, testConfig } from './helpers.ts'
 
 const DAY = 86_400_000
@@ -351,4 +352,98 @@ test('the launcher passes the environment through stdin and leaves the rest of s
     },
   )
   assert.equal(output, 'héllo, wörld|a=b c\nthe rest of the input\n')
+})
+
+test('a session is busy while a session it started works or a deploy it asked for is pending', async () => {
+  const { store, sessions, home } = await setup()
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+  })
+  const child = store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    parentId: parent.id,
+  })
+  assert.deepEqual(sessions.activity(parent), {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  })
+
+  store.updateSession(child.id, { status: 'running' })
+  sessions.noteDeployStarted(parent.id)
+  const busy = sessions.activity(parent)
+  assert.deepEqual(
+    busy.busyChildren.map(row => row.id),
+    [child.id],
+  )
+  assert.equal(busy.deploying, true)
+  const current = store.getSession(child.id)
+  assert.ok(current)
+  assert.equal(sessions.activity(current).running, true)
+})
+
+test('a session card shows its state and the end of a long last answer', async () => {
+  const { store, home } = await setup()
+  const now = Date.UTC(2026, 11, 20)
+  const main = store.createSession(
+    {
+      kind: 'executor',
+      project: 'blog',
+      cwd: '/w/blog',
+      chatId: PRIMARY_ID,
+      threadId: 9,
+      pinned: true,
+      title: 'Blog',
+      taskId: 'gone-task',
+    },
+    now - DAY,
+  )
+  store.updateSession(main.id, {
+    last_text: `${'x'.repeat(50)}Which layout do we keep?`,
+    last_turn: 'ok',
+  })
+  const row = store.getSession(main.id)
+  assert.ok(row)
+  const idle = {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  }
+  const card = sessionCard(row, idle, undefined, 30, now)
+  assert.match(card, /pinned: the main thread of the project/)
+  assert.match(card, /- idle/)
+  assert.match(card, /task closed or no longer delegated/)
+  assert.match(card, /last turn: ok, 24 h ago/)
+  assert.match(card, /…x{6}Which layout do we keep\?$/)
+
+  const fresh = store.createSession({ kind: 'assistant', cwd: home.dir })
+  const queued = sessionCard(
+    fresh,
+    { ...idle, queued: true, awaitingApproval: true },
+    undefined,
+    30,
+    now,
+  )
+  assert.match(
+    queued,
+    /busy: queued for an executor slot; waiting for the owner's confirmation/,
+  )
+  assert.match(queued, /no finished turn yet/)
+  assert.match(queued, /\(no answer recorded\)$/)
+
+  store.updateSession(fresh.id, { summary: 'Done, the site is up.' })
+  const old = store.getSession(fresh.id)
+  assert.ok(old)
+  const legacy = sessionCard(old, idle, undefined, 30, now)
+  assert.match(legacy, /outcome not recorded/)
+  assert.match(legacy, /\(preview only\) Done, the site is up\.$/)
 })

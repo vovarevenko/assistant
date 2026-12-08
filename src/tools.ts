@@ -8,12 +8,12 @@ import {
 } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 
-import { shortId } from './agent/prompt.ts'
+import { ago, shortId } from './agent/prompt.ts'
 import type { Deployer } from './deploy.ts'
 import type { Home } from './home.ts'
 import { parseTask, renderMeta } from './linear/meta.ts'
 import type { Projects } from './projects.ts'
-import type { Sessions } from './sessions/service.ts'
+import type { SessionActivity, Sessions } from './sessions/service.ts'
 import type { SessionRow, TaskRow } from './store.ts'
 import type { Tasks } from './tasks.ts'
 
@@ -118,6 +118,73 @@ function taskLine(task: TaskRow): string {
   const due = task.due_date ? `, due ${task.due_date}` : ''
   const suffix = settings ? ` (${settings})` : ''
   return `- ${task.identifier} "${task.title}" [${task.state_type}${due}]${suffix} ${task.url}`
+}
+
+/** In `session_list`, a longer last answer keeps only its end; `session_info` gives all of it. */
+const LIST_TEXT_LIMIT = 1_500
+
+/** One session as the assistant sees it when it reviews the open sessions. */
+export function sessionCard(
+  session: SessionRow,
+  activity: SessionActivity,
+  tasks: Tasks | undefined,
+  textLimit: number,
+  now: number,
+): string {
+  const scope =
+    session.kind === 'assistant'
+      ? 'assistant'
+      : `executor, project ${session.project ?? '—'}`
+  const flags = [
+    activity.running ? 'turn in progress' : '',
+    activity.queued ? 'queued for an executor slot' : '',
+    activity.awaitingApproval ? "waiting for the owner's confirmation" : '',
+    activity.deploying ? 'a deploy it started has not reported back' : '',
+    ...activity.busyChildren.map(
+      child =>
+        `waits for session "${child.title}" (${shortId(child.id)}) that is still working`,
+    ),
+  ].filter(Boolean)
+  const pin = session.pinned
+    ? session.kind === 'executor'
+      ? 'pinned: the main thread of the project'
+      : 'pinned'
+    : 'not pinned'
+  const where =
+    session.chat_id === null ? 'background, no thread' : 'Telegram thread'
+  let task = ''
+  if (session.task_id) {
+    const row = tasks
+      ?.list()
+      .find(candidate => candidate.id === session.task_id)
+    task = row
+      ? `task ${row.identifier} "${row.title}", state ${row.state_type}${row.running ? ', running' : ''}`
+      : 'task closed or no longer delegated to the assistant'
+  }
+  // Sessions that finished turns before full answers were kept have only the short preview.
+  const unrecorded = !session.last_turn && Boolean(session.summary)
+  const turn = session.last_turn
+    ? `last turn: ${session.last_turn}, ${ago(session.last_activity_at, now)}`
+    : unrecorded
+      ? 'last turn: outcome not recorded, the full answer was not kept'
+      : 'no finished turn yet'
+  const text = session.last_text.trim()
+  const answer = unrecorded
+    ? `(preview only) ${session.summary}`
+    : !text
+      ? '(no answer recorded)'
+      : text.length > textLimit
+        ? `…${text.slice(-textLimit)}`
+        : text
+  const facts = [
+    `### "${session.title || 'untitled'}" (${shortId(session.id)})`,
+    `- ${scope}; ${where}; ${pin}`,
+    `- ${flags.length > 0 ? `busy: ${flags.join('; ')}` : 'idle'}`,
+    task ? `- ${task}` : '',
+    `- ${turn}`,
+    '- Last answer:',
+  ].filter(Boolean)
+  return `${facts.join('\n')}\n\n${answer}`
 }
 
 function requireTasks(deps: ToolDeps): Tasks {
@@ -330,6 +397,43 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           parent: session,
         })
         return `Executor started: "${started.title}" (${shortId(started.id)}).`
+      }),
+    ),
+    tool(
+      'session_list',
+      'Open sessions other than this one, most recent first: state, pinning, linked task, how the last turn ended and the end of the last answer.',
+      {},
+      reply(async () => {
+        await deps.tasks?.sync().catch(() => undefined)
+        const now = Date.now()
+        const cards = sessions
+          .list()
+          .filter(other => other.id !== session.id)
+          .map(other =>
+            sessionCard(
+              other,
+              sessions.activity(other),
+              deps.tasks,
+              LIST_TEXT_LIMIT,
+              now,
+            ),
+          )
+        return cards.join('\n\n') || 'No other open sessions.'
+      }),
+    ),
+    tool(
+      'session_info',
+      'One session in full: the same fields as session_list and the whole last answer.',
+      { session: z.string().describe('Short id of the session') },
+      reply(({ session: ref }) => {
+        const target = sessions.resolve(ref)
+        return sessionCard(
+          target,
+          sessions.activity(target),
+          deps.tasks,
+          Number.POSITIVE_INFINITY,
+          Date.now(),
+        )
       }),
     ),
     tool(

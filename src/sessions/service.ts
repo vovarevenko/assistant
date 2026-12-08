@@ -96,12 +96,33 @@ export class SessionError extends Error {}
 
 const TITLE_LIMIT = 48
 const SUMMARY_LIMIT = 160
+/** The last answer is kept up to this length; a longer one keeps its end, where questions to the owner usually are. */
+const LAST_TEXT_LIMIT = 8_000
 const EVENT_TEXT_LIMIT = 4_000
 const DAY_MS = 86_400_000
 
 function clip(text: string, limit: number): string {
   const line = text.replace(/\s+/g, ' ').trim()
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
+}
+
+function tail(text: string, limit: number): string {
+  const clean = text.trim()
+  return clean.length > limit ? `…${clean.slice(-(limit - 1))}` : clean
+}
+
+/** What a session is busy with right now, beyond its stored row. */
+export interface SessionActivity {
+  /** A turn is in progress. */
+  running: boolean
+  /** An input waits for a free executor slot. */
+  queued: boolean
+  /** A tool call waits for the owner's button. */
+  awaitingApproval: boolean
+  /** A deploy started by this session has not reported back. */
+  deploying: boolean
+  /** Open sessions this one hears from (it started or messaged them) that are running or queued. */
+  busyChildren: SessionRow[]
 }
 
 /** Opens every input the gateway writes on its own behalf, so the model does not take it for the owner's words. */
@@ -140,6 +161,8 @@ export class Sessions {
   private readonly listeners: TurnListener[] = []
   private readonly reports = new Map<string, TaskReport>()
   private readonly retried = new Set<string>()
+  /** Number of tool calls of a session waiting for the owner's confirmation. */
+  private readonly asking = new Map<string, number>()
   private readonly restartAfterTurn = new Set<string>()
   private draftSequence = Math.floor(Math.random() * 1_000_000) + 1
   private toolFactory: ToolFactory = () => ({})
@@ -459,6 +482,8 @@ export class Sessions {
       status: live?.busy ? 'running' : 'idle',
       last_activity_at: Date.now(),
       summary: clip(outcome.text, SUMMARY_LIMIT),
+      last_text: tail(outcome.text, LAST_TEXT_LIMIT),
+      last_turn: outcome.interrupted ? 'stopped' : outcome.ok ? 'ok' : 'error',
     })
 
     const target = this.target(session)
@@ -553,11 +578,14 @@ export class Sessions {
       session.chat_id === null
         ? `${t('approval.background', { title: session.title })}\n`
         : ''
-    const allowed = await this.approvals.request(
-      target,
-      `${header}${describeCall(toolName, input)}`,
-      signal,
-    )
+    this.asking.set(sessionId, (this.asking.get(sessionId) ?? 0) + 1)
+    const allowed = await this.approvals
+      .request(target, `${header}${describeCall(toolName, input)}`, signal)
+      .finally(() => {
+        const left = (this.asking.get(sessionId) ?? 1) - 1
+        if (left > 0) this.asking.set(sessionId, left)
+        else this.asking.delete(sessionId)
+      })
     return allowed
       ? { behavior: 'allow', updatedInput: input }
       : {
@@ -729,6 +757,26 @@ export class Sessions {
     return this.store.listSessions()
   }
 
+  /** What a session is busy with: the live state the stored row does not show. */
+  activity(session: SessionRow): SessionActivity {
+    const queuedIds = new Set(this.waiting.map(entry => entry.sessionId))
+    const isRunning = (row: SessionRow) =>
+      this.live.get(row.id)?.busy === true || row.status === 'running'
+    return {
+      running: isRunning(session),
+      queued: queuedIds.has(session.id),
+      awaitingApproval: this.asking.has(session.id),
+      deploying: this.store.kvGet<string>(DEPLOY_ORIGIN_KEY) === session.id,
+      busyChildren: this.store
+        .listSessions()
+        .filter(
+          child =>
+            child.parent_id === session.id &&
+            (isRunning(child) || queuedIds.has(child.id)),
+        ),
+    }
+  }
+
   /** Finds a session by its id or by the short id shown to the model. */
   resolve(ref: string): SessionRow {
     const needle = ref.trim().toLowerCase()
@@ -817,6 +865,7 @@ export class Sessions {
     this.live.get(session.id)?.close()
     this.live.delete(session.id)
     this.reports.delete(session.id)
+    this.asking.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
       await this.transport

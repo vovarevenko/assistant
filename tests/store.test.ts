@@ -182,3 +182,18 @@ test('alerts about one unknown sender are rate-limited and count what was swallo
   assert.equal(store.noteUnknownSender(999, quiet, quiet + 1), 2)
   assert.equal(store.noteUnknownSender(1000, quiet, 60_000), 0)
 })
+
+test('a session keeps its last answer and how its last turn ended', () => {
+  const store = new Store(':memory:')
+  const session = store.createSession({ kind: 'assistant', cwd: '/home' })
+  assert.equal(session.last_text, '')
+  assert.equal(session.last_turn, '')
+  store.updateSession(session.id, {
+    last_text: 'Done. Deploy now?',
+    last_turn: 'ok',
+  })
+  const updated = store.getSession(session.id)
+  assert.ok(updated)
+  assert.equal(updated.last_text, 'Done. Deploy now?')
+  assert.equal(updated.last_turn, 'ok')
+})

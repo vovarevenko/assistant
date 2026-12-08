@@ -51,7 +51,7 @@ function commonValues(config: Config): Record<string, string> {
 /** Short id shown to the model; tools accept it as a prefix of the full session id. */
 export const shortId = (id: string): string => id.slice(0, 8)
 
-function ago(from: number, now: number): string {
+export function ago(from: number, now: number): string {
   const minutes = Math.max(0, Math.round((now - from) / 60_000))
   if (minutes < 1) return 'just now'
   if (minutes < 60) return `${String(minutes)} min ago`

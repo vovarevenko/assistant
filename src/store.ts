@@ -30,6 +30,10 @@ export interface SessionRow {
   /** Assistant session that started this one and wants to hear when a turn finishes. */
   parent_id: string | null
   summary: string
+  /** Full text of the last answer, as the owner saw it; empty before the first finished turn. */
+  last_text: string
+  /** How the last turn ended: `ok`, `error` or `stopped`; empty before the first finished turn. */
+  last_turn: string
   created_at: number
   last_activity_at: number
 }
@@ -125,6 +129,10 @@ const MIGRATIONS: string[] = [
   );
   `,
   `ALTER TABLE messages ADD COLUMN text TEXT;`,
+  `
+  ALTER TABLE sessions ADD COLUMN last_text TEXT NOT NULL DEFAULT '';
+  ALTER TABLE sessions ADD COLUMN last_turn TEXT NOT NULL DEFAULT '';
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -143,6 +151,8 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'linear_session_id',
   'parent_id',
   'summary',
+  'last_text',
+  'last_turn',
   'last_activity_at',
 ])
 
