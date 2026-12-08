@@ -10,6 +10,16 @@ node_modules/
 # because the formatter reads this file and would otherwise check the plugin's JSON.
 .omc/
 
+# Placeholders the Claude Code sandbox mounts over protected paths in a session's folder,
+# and the worktrees of sessions. Nothing here is tracked; the formatter cannot read them.
+.mcp.json
+.claude/settings.json
+.claude/settings.local.json
+.claude/launch.json
+.claude/loop.md
+.claude/scheduled_tasks.json
+.claude/worktrees/
+
 # Local runtime data: state, transcripts, the home repository, the workspace
 .data/
 
