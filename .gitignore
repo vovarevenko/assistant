@@ -6,6 +6,10 @@
 node_modules/
 .eslintcache
 
+# State of the oh-my-claudecode plugin. Listed here and not only in a personal global ignore,
+# because the formatter reads this file and would otherwise check the plugin's JSON.
+.omc/
+
 # Local runtime data: state, transcripts, the home repository, the workspace
 .data/
 
