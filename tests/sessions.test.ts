@@ -508,3 +508,184 @@ test('a session card shows a turn cut by a restart and what the owner asked', as
     'the full card shows all of it',
   )
 })
+
+test('a declared status is stored with a turn that ended normally, and only with it', async () => {
+  const { store, sessions, home } = await setup()
+  const session = store.createSession({ kind: 'assistant', cwd: home.dir })
+  const row = () => {
+    const current = store.getSession(session.id)
+    assert.ok(current)
+    return current
+  }
+
+  sessions.setTurnStatus(session.id, {
+    status: 'waiting',
+    note: 'the price list from the supplier',
+    tasks: ['ABC-12'],
+  })
+  sessions.recordTurn(row(), outcome())
+  assert.equal(row().last_turn, 'ok')
+  assert.equal(row().turn_status, 'waiting')
+  assert.equal(row().turn_note, 'the price list from the supplier')
+  assert.equal(row().waiting_tasks, 'ABC-12')
+
+  sessions.recordTurn(row(), outcome())
+  assert.equal(row().turn_status, '', 'a turn without a status has none')
+  assert.equal(row().waiting_tasks, '')
+
+  sessions.setTurnStatus(session.id, { status: 'done', note: '', tasks: [] })
+  sessions.recordTurn(row(), outcome({ ok: false, text: 'API error' }))
+  assert.equal(row().last_turn, 'error')
+  assert.equal(row().turn_status, '', 'a failed turn has an unknown outcome')
+
+  sessions.setTurnStatus(session.id, { status: 'done', note: '', tasks: [] })
+  sessions.shutdown()
+  sessions.recordTurn(row(), outcome({ ok: false, text: 'aborted' }))
+  assert.equal(row().last_turn, 'interrupted')
+  assert.equal(row().turn_status, '')
+  assert.equal(
+    row().last_text,
+    'API error',
+    'a turn cut by a restart keeps the last answer the owner saw',
+  )
+})
+
+test('the report of an executor counts as taken in once its parent finishes a turn on it', async () => {
+  const { store, sessions, home } = await setup()
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+  })
+  const child = store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    parentId: parent.id,
+  })
+  const get = (id: string) => {
+    const row = store.getSession(id)
+    assert.ok(row)
+    return row
+  }
+
+  sessions.recordTurn(
+    get(child.id),
+    outcome({ inputs: [{ text: 'brief', origin: 'assistant' }] }),
+  )
+  assert.equal(get(child.id).handoff, 'pending')
+  const event = {
+    text: 'event',
+    origin: 'assistant' as const,
+    about: { session: child.id, turnEndedAt: get(child.id).last_activity_at },
+  }
+
+  sessions.recordTurn(get(parent.id), outcome({ ok: false, inputs: [event] }))
+  assert.equal(
+    get(child.id).handoff,
+    'pending',
+    'a failed turn of the parent took nothing in',
+  )
+
+  // The child worked once more before the parent got to the first event.
+  store.updateSession(child.id, {
+    last_activity_at: event.about.turnEndedAt + 1,
+  })
+  sessions.recordTurn(get(parent.id), outcome({ inputs: [event] }))
+  assert.equal(
+    get(child.id).handoff,
+    'pending',
+    'an event about an earlier turn does not cover a later one',
+  )
+
+  const fresh = {
+    ...event,
+    about: { ...event.about, turnEndedAt: get(child.id).last_activity_at },
+  }
+  sessions.recordTurn(get(parent.id), outcome({ inputs: [fresh] }))
+  assert.equal(get(child.id).handoff, 'accepted')
+
+  sessions.recordTurn(get(child.id), outcome())
+  assert.equal(
+    get(child.id).handoff,
+    '',
+    'a turn that answered the owner directly is not reported to the parent',
+  )
+})
+
+test('a session card shows the declared status, who started it and what the owner asked', async () => {
+  const { store, home } = await setup()
+  const now = Date.UTC(2026, 11, 20)
+  const idle = {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  }
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    title: 'deploy the assistant',
+  })
+  store.updateSession(parent.id, {
+    last_turn: 'interrupted',
+    last_request: `Deploy the assistant ${'please '.repeat(80)}`,
+  })
+  const cut = store.getSession(parent.id)
+  assert.ok(cut)
+  const cutCard = sessionCard(cut, idle, undefined, 30, now)
+  assert.match(cutCard, /last turn: interrupted: a restart of the gateway/)
+  assert.match(cutCard, /status of the last turn: unknown/)
+  assert.match(
+    cutCard,
+    /Last message of the owner here: Deploy the assistant please/,
+  )
+  assert.match(cutCard, /…\n- Last answer/, 'a list shortens a long request')
+  assert.doesNotMatch(
+    sessionCard(cut, idle, undefined, Number.POSITIVE_INFINITY, now),
+    /…\n- Last answer/,
+    'the full card shows all of it',
+  )
+
+  const child = store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    parentId: parent.id,
+  })
+  store.updateSession(child.id, {
+    last_turn: 'ok',
+    turn_status: 'waiting',
+    turn_note: 'the release of the supplier',
+    waiting_tasks: 'ABC-12',
+    handoff: 'accepted',
+  })
+  const waiting = store.getSession(child.id)
+  assert.ok(waiting)
+  const card = sessionCard(waiting, idle, undefined, 30, now, cut)
+  assert.match(
+    card,
+    /started by session "deploy the assistant" \(\w{8}\); it took in the report/,
+  )
+  assert.match(
+    card,
+    /waiting: the release of the supplier; held by tasks: ABC-12 not among the open tasks/,
+  )
+  assert.match(
+    sessionCard(waiting, idle, undefined, 30, now),
+    /started by a session that is deleted now/,
+  )
+
+  store.updateSession(child.id, {
+    turn_status: 'question',
+    turn_note: 'Which layout do we keep?',
+  })
+  const asking = store.getSession(child.id)
+  assert.ok(asking)
+  assert.match(
+    sessionCard(asking, idle, undefined, 30, now, cut),
+    /question to the owner: Which layout do we keep\?/,
+  )
+})

@@ -56,6 +56,15 @@ export interface TaskReport {
   summary: string
 }
 
+/** What an agent declares about the turn it is finishing. */
+export interface TurnStatus {
+  status: 'done' | 'question' | 'waiting'
+  /** The question to the owner or what the session waits for, in one line. */
+  note: string
+  /** Identifiers of the tracker tasks that hold a `waiting` status. */
+  tasks: string[]
+}
+
 export interface StartExecutorInput {
   project: string
   /** Self-contained task text: the executor sees nothing of the assistant's context. */
@@ -161,6 +170,8 @@ export class Sessions {
   private readonly waiting: { sessionId: string; input: TurnInput }[] = []
   private readonly listeners: TurnListener[] = []
   private readonly reports = new Map<string, TaskReport>()
+  /** Statuses declared during the running turn, stored when the turn ends. */
+  private readonly statuses = new Map<string, TurnStatus>()
   /** Set on shutdown: a turn that ends from now on was cut short by the restart. */
   private stopping = false
   private readonly retried = new Set<string>()
@@ -526,12 +537,41 @@ export class Sessions {
     this.drain()
   }
 
-  /** Stores how a finished turn ended. */
+  /** The session that hears how this turn ended: the parent, when the turn answered it. */
+  private parentToTell(
+    session: SessionRow,
+    outcome: TurnOutcome,
+  ): SessionRow | undefined {
+    if (
+      !session.parent_id ||
+      !outcome.inputs.some(input => input.origin === 'assistant')
+    )
+      return undefined
+    return this.store.getSession(session.parent_id)
+  }
+
+  /**
+   * Stores what a finished turn says: how it ended, the status the agent declared and whether
+   * a parent is to hear of it. A turn that answered events about child sessions means the
+   * parent has taken their reports in.
+   */
   recordTurn(session: SessionRow, outcome: TurnOutcome): void {
+    const declared = this.statuses.get(session.id)
+    this.statuses.delete(session.id)
+    const lastTurn = this.stopping
+      ? 'interrupted'
+      : outcome.interrupted
+        ? 'stopped'
+        : outcome.ok
+          ? 'ok'
+          : 'error'
+    // A status only counts for a turn that ended normally: otherwise the outcome is unknown.
+    const status = lastTurn === 'ok' ? declared : undefined
+    const now = Date.now()
     this.store.updateSession(session.id, {
       status:
         !this.stopping && this.live.get(session.id)?.busy ? 'running' : 'idle',
-      last_activity_at: Date.now(),
+      last_activity_at: now,
       // A turn cut by a restart told the owner nothing: the last answer stays as it was.
       ...(this.stopping
         ? {}
@@ -539,25 +579,31 @@ export class Sessions {
             summary: clip(outcome.text, SUMMARY_LIMIT),
             last_text: tail(outcome.text, LAST_TEXT_LIMIT),
           }),
-      last_turn: this.stopping
-        ? 'interrupted'
-        : outcome.interrupted
-          ? 'stopped'
-          : outcome.ok
-            ? 'ok'
-            : 'error',
+      last_turn: lastTurn,
+      turn_status: status?.status ?? '',
+      turn_note: status ? clip(status.note, SUMMARY_LIMIT) : '',
+      waiting_tasks: status?.tasks.join(', ') ?? '',
+      handoff: this.parentToTell(session, outcome) ? 'pending' : '',
     })
+    if (lastTurn !== 'ok') return
+    for (const input of outcome.inputs) {
+      const child = input.about
+        ? this.store.getSession(input.about.session)
+        : undefined
+      // A later turn of the child waits for its own event.
+      if (
+        child?.handoff === 'pending' &&
+        child.last_activity_at === input.about?.turnEndedAt
+      )
+        this.store.updateSession(child.id, { handoff: 'accepted' })
+    }
   }
 
   /** Tells the assistant session that started an executor how its turn ended. */
   private notifyParent(session: SessionRow, outcome: TurnOutcome): void {
-    if (
-      !session.parent_id ||
-      !outcome.inputs.some(input => input.origin === 'assistant')
-    )
-      return
-    const parent = this.store.getSession(session.parent_id)
-    if (!parent) return
+    const parent = this.parentToTell(session, outcome)
+    const current = this.store.getSession(session.id)
+    if (!parent || !current) return
     const verdict = outcome.interrupted
       ? 'was stopped'
       : outcome.ok
@@ -574,7 +620,11 @@ export class Sessions {
       '',
       'Your reply goes to the owner in this thread. Finish what is left to do, then tell the owner the outcome in a sentence or two.',
     ].join('\n')
-    this.dispatch(parent, { text, origin: 'assistant' })
+    this.dispatch(parent, {
+      text,
+      origin: 'assistant',
+      about: { session: session.id, turnEndedAt: current.last_activity_at },
+    })
   }
 
   private async authorize(
@@ -890,6 +940,7 @@ export class Sessions {
     this.live.get(session.id)?.close()
     this.live.delete(session.id)
     this.reports.delete(session.id)
+    this.statuses.delete(session.id)
     this.asking.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
@@ -952,6 +1003,13 @@ export class Sessions {
       origin: 'assistant',
     })
     return true
+  }
+
+  // --- Turn statuses ----------------------------------------------------------------------
+
+  /** Remembers the status an agent declared; it is stored with the outcome when the turn ends. */
+  setTurnStatus(sessionId: string, status: TurnStatus): void {
+    this.statuses.set(sessionId, status)
   }
 
   // --- Task reports -----------------------------------------------------------------------

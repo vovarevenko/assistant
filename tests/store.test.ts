@@ -120,10 +120,12 @@ test('a turn running at a restart of the gateway is recorded as interrupted', ()
   before.updateSession(session.id, {
     status: 'running',
     last_turn: 'ok',
+    turn_status: 'waiting',
+    turn_note: 'the executor',
     last_text: 'Started the executor.',
     last_request: 'Deploy the assistant',
   })
-  before.updateSession(quiet.id, { last_turn: 'ok' })
+  before.updateSession(quiet.id, { last_turn: 'ok', turn_status: 'done' })
   before.upsertTask(task('1', 'A-1'))
   before.markTaskRunning('1', true)
   before.close()
@@ -132,9 +134,13 @@ test('a turn running at a restart of the gateway is recorded as interrupted', ()
   const cut = after.getSession(session.id)
   assert.equal(cut?.status, 'idle')
   assert.equal(cut.last_turn, 'interrupted')
+  assert.equal(cut.turn_status, '', 'the outcome of a cut turn is unknown')
+  assert.equal(cut.turn_note, '')
   assert.equal(cut.last_request, 'Deploy the assistant')
   assert.equal(cut.last_text, 'Started the executor.')
-  assert.equal(after.getSession(quiet.id)?.last_turn, 'ok')
+  const untouched = after.getSession(quiet.id)
+  assert.equal(untouched?.last_turn, 'ok')
+  assert.equal(untouched.turn_status, 'done')
   assert.equal(after.getTask('1')?.running, 0)
   after.close()
 })

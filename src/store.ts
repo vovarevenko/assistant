@@ -37,8 +37,22 @@ export interface SessionRow {
    * restart of the gateway); empty before the first finished turn.
    */
   last_turn: string
+  /**
+   * What the agent declared about its last turn: `done`, `question` or `waiting`.
+   * Empty when it declared nothing or the turn did not end normally: the outcome is unknown.
+   */
+  turn_status: string
+  /** The question to the owner or what the session waits for, in one line. */
+  turn_note: string
+  /** Identifiers of the tracker tasks that hold a `waiting` status, comma-separated. */
+  waiting_tasks: string
   /** The latest message of the owner in this session, so an unfinished turn still shows what was asked. */
   last_request: string
+  /**
+   * Whether the parent heard how the last turn ended: `pending` — the gateway sent it the event,
+   * `accepted` — the parent finished a turn on it; empty when the last turn was not reported.
+   */
+  handoff: string
   created_at: number
   last_activity_at: number
 }
@@ -139,6 +153,12 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN last_turn TEXT NOT NULL DEFAULT '';
   `,
   `ALTER TABLE sessions ADD COLUMN last_request TEXT NOT NULL DEFAULT '';`,
+  `
+  ALTER TABLE sessions ADD COLUMN turn_status TEXT NOT NULL DEFAULT '';
+  ALTER TABLE sessions ADD COLUMN turn_note TEXT NOT NULL DEFAULT '';
+  ALTER TABLE sessions ADD COLUMN waiting_tasks TEXT NOT NULL DEFAULT '';
+  ALTER TABLE sessions ADD COLUMN handoff TEXT NOT NULL DEFAULT '';
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -159,7 +179,11 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'summary',
   'last_text',
   'last_turn',
+  'turn_status',
+  'turn_note',
+  'waiting_tasks',
   'last_request',
+  'handoff',
   'last_activity_at',
 ])
 
@@ -193,7 +217,8 @@ export class Store {
     this.migrate()
     // A turn cannot survive a restart of the gateway: one still running was cut short.
     this.db.exec(
-      `UPDATE sessions SET status = 'idle', last_turn = 'interrupted' WHERE status = 'running';
+      `UPDATE sessions SET status = 'idle', last_turn = 'interrupted', turn_status = '', turn_note = '',
+         waiting_tasks = '' WHERE status = 'running';
        UPDATE tasks SET running = 0;`,
     )
   }

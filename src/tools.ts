@@ -124,6 +124,18 @@ function taskLine(task: TaskRow): string {
 const LIST_TEXT_LIMIT = 1_500
 /** In `session_list`, the owner's last request keeps only its beginning. */
 const LIST_REQUEST_LIMIT = 300
+const CLOSED_STATES = new Set(['completed', 'canceled'])
+
+/** A task as a session card mentions it: whether it is still open. */
+function taskState(tasks: Tasks | undefined, ref: string): string {
+  const row = tasks?.find(ref)
+  if (!row)
+    return `${ref} not among the open tasks of the assistant (closed or not delegated)`
+  const state = CLOSED_STATES.has(row.state_type)
+    ? 'closed'
+    : `open, ${row.state_type}`
+  return `${row.identifier} "${row.title}" ${state}${row.running ? ', running' : ''}`
+}
 
 const LAST_TURN: Record<string, string> = {
   ok: 'ok',
@@ -133,6 +145,47 @@ const LAST_TURN: Record<string, string> = {
     'interrupted: a restart of the gateway cut it short, nothing was answered',
 }
 
+function statusLine(session: SessionRow, tasks: Tasks | undefined): string {
+  const note = session.turn_note ? `: ${session.turn_note}` : ''
+  switch (session.turn_status) {
+    case 'done':
+      return 'status of the last turn: done'
+    case 'question':
+      return `status of the last turn: question to the owner${note}`
+    case 'waiting': {
+      const refs = session.waiting_tasks
+        .split(',')
+        .map(ref => ref.trim())
+        .filter(Boolean)
+      const held =
+        refs.length > 0
+          ? `; held by tasks: ${refs.map(ref => taskState(tasks, ref)).join('; ')}`
+          : '; no task holds the wait'
+      return `status of the last turn: waiting${note}${held}`
+    }
+    default:
+      return 'status of the last turn: unknown, the agent did not set it'
+  }
+}
+
+/** Who started the session and whether it took the last report in. */
+function parentLine(
+  session: SessionRow,
+  parent: SessionRow | undefined,
+): string {
+  if (!session.parent_id) return ''
+  if (!parent) return 'started by a session that is deleted now'
+  const who = `started by session "${parent.title}" (${shortId(parent.id)})`
+  switch (session.handoff) {
+    case 'accepted':
+      return `${who}; it took in the report of the last turn`
+    case 'pending':
+      return `${who}; the report of the last turn was sent there and is not taken in yet`
+    default:
+      return `${who}; the last turn answered the owner, not that session`
+  }
+}
+
 /** One session as the assistant sees it when it reviews the open sessions. */
 export function sessionCard(
   session: SessionRow,
@@ -140,6 +193,7 @@ export function sessionCard(
   tasks: Tasks | undefined,
   textLimit: number,
   now: number,
+  parent?: SessionRow,
 ): string {
   const scope =
     session.kind === 'assistant'
@@ -186,6 +240,7 @@ export function sessionCard(
       : text.length > textLimit
         ? `…${text.slice(-textLimit)}`
         : text
+  const origin = parentLine(session, parent)
   const request = session.last_request.trim()
   // A list shortens the request like the answer; a full card shows all of it.
   const requestLimit = Number.isFinite(textLimit)
@@ -198,9 +253,11 @@ export function sessionCard(
   const facts = [
     `### "${session.title || 'untitled'}" (${shortId(session.id)})`,
     `- ${scope}; ${where}; ${pin}`,
+    origin ? `- ${origin}` : '',
     `- ${flags.length > 0 ? `busy: ${flags.join('; ')}` : 'idle'}`,
     task ? `- ${task}` : '',
     `- ${turn}`,
+    session.last_turn ? `- ${statusLine(session, tasks)}` : '',
     asked ? `- Last message of the owner here: ${asked}` : '',
     '- Last answer:',
   ].filter(Boolean)
@@ -210,6 +267,89 @@ export function sessionCard(
 function requireTasks(deps: ToolDeps): Tasks {
   if (!deps.tasks) throw new Error('The Linear task tracker is not connected')
   return deps.tasks
+}
+
+const TASK_ID = /^[A-Za-z][A-Za-z0-9]*-\d+$/
+
+const STATUS_DESCRIPTION =
+  'Declare how this turn ends. Call it at the end of every turn; the last call of a turn counts, and a turn without it has an unknown outcome.'
+const STATUS_FIELD = z
+  .enum(['done', 'question', 'waiting'])
+  .describe(
+    'done — nothing in this session waits and nothing is asked; question — the owner has to answer or decide; waiting — the work is not finished and waits for something else',
+  )
+const NOTE_FIELD = z
+  .string()
+  .max(300)
+  .optional()
+  .describe(
+    'For question: the question itself; for waiting: what exactly is awaited. One line',
+  )
+
+function requireNote(status: string, note: string | undefined): string {
+  const text = note?.trim() ?? ''
+  if (status !== 'done' && !text)
+    throw new Error(`Status "${status}" needs a note in one line`)
+  return text
+}
+
+/** The status tool of an executor: no tracker, its leftovers belong to whoever started it. */
+function executorStatusTool(deps: ToolDeps, session: SessionRow) {
+  return tool(
+    'turn_status',
+    STATUS_DESCRIPTION,
+    { status: STATUS_FIELD, note: NOTE_FIELD },
+    reply(({ status, note }) => {
+      deps.sessions.setTurnStatus(session.id, {
+        status,
+        note: requireNote(status, note),
+        tasks: [],
+      })
+      return 'Status recorded.'
+    }),
+  )
+}
+
+/**
+ * The status tool of the assistant. A wait longer than the turn is a task: without one,
+ * `waiting` passes only while the gateway itself will wake the session.
+ */
+function assistantStatusTool(deps: ToolDeps, session: SessionRow) {
+  return tool(
+    'turn_status',
+    STATUS_DESCRIPTION,
+    {
+      status: STATUS_FIELD,
+      note: NOTE_FIELD,
+      tasks: z
+        .array(z.string().regex(TASK_ID))
+        .optional()
+        .describe(
+          'For waiting: identifiers of the Linear tasks that track the wait, e.g. ABC-12',
+        ),
+    },
+    reply(async ({ status, note, tasks: refs = [] }) => {
+      const text = requireNote(status, note)
+      const held = status === 'waiting' ? refs : []
+      if (status === 'waiting' && deps.tasks) {
+        const tracker = deps.tasks
+        await Promise.all(held.map(ref => tracker.get(ref)))
+        const activity = deps.sessions.activity(session)
+        const wokenByGateway =
+          activity.busyChildren.length > 0 || activity.deploying
+        if (held.length === 0 && !wokenByGateway)
+          throw new Error(
+            'Nothing the gateway tracks will wake this session: create a task for the wait with task_create (what is awaited and how to tell it happened) and pass its identifier in `tasks`.',
+          )
+      }
+      deps.sessions.setTurnStatus(session.id, {
+        status,
+        note: text,
+        tasks: held.map(ref => ref.toUpperCase()),
+      })
+      return 'Status recorded.'
+    }),
+  )
 }
 
 /** Tools shared by both profiles: they act on the session that calls them. */
@@ -273,9 +413,14 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
 function assistantTools(deps: ToolDeps, session: SessionRow) {
   const { sessions, projects, home } = deps
   const chatId = session.chat_id ?? undefined
+  const parentOf = (row: SessionRow) =>
+    row.parent_id
+      ? sessions.list().find(candidate => candidate.id === row.parent_id)
+      : undefined
 
   const tools = [
     ...sessionTools(deps, session),
+    assistantStatusTool(deps, session),
 
     tool(
       'journal_add',
@@ -438,6 +583,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
               deps.tasks,
               LIST_TEXT_LIMIT,
               now,
+              parentOf(other),
             ),
           )
         return cards.join('\n\n') || 'No other open sessions.'
@@ -455,6 +601,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           deps.tasks,
           Number.POSITIVE_INFINITY,
           Date.now(),
+          parentOf(target),
         )
       }),
     ),
@@ -613,7 +760,10 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
 }
 
 function bridgeTools(deps: ToolDeps, session: SessionRow) {
-  const tools = sessionTools(deps, session)
+  const tools = [
+    ...sessionTools(deps, session),
+    executorStatusTool(deps, session),
+  ]
   if (!deps.tasks || !session.task_id) return tools
   const taskId = session.task_id
   return [

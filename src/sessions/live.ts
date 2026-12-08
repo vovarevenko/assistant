@@ -19,6 +19,8 @@ export type TurnOrigin = 'owner' | 'assistant' | 'scheduler'
 export interface TurnInput {
   text: string
   origin: TurnOrigin
+  /** For the gateway event about a finished turn of a child session: which session and turn. */
+  about?: { session: string; turnEndedAt: number }
 }
 
 export interface TurnOutcome {
