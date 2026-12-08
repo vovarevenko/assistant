@@ -1,0 +1,354 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHmac } from 'node:crypto'
+import { test } from 'node:test'
+
+import { encodeEnvironment } from '../src/agent/spawn.ts'
+import { ROOT_DIR } from '../src/config.ts'
+import { Home } from '../src/home.ts'
+import { verifyLinearSignature } from '../src/http.ts'
+import { Limits } from '../src/limits.ts'
+import { Projects } from '../src/projects.ts'
+import { SessionError, Sessions } from '../src/sessions/service.ts'
+import { Store } from '../src/store.ts'
+import { splitText } from '../src/telegram/transport.ts'
+import { t } from '../src/texts.ts'
+import { FakeTransport, PRIMARY_ID, testConfig } from './helpers.ts'
+
+const DAY = 86_400_000
+
+async function setup(overrides: Record<string, string> = {}) {
+  const config = testConfig(overrides)
+  const store = new Store(':memory:')
+  const transport = new FakeTransport()
+  const home = new Home(config)
+  await home.ensure()
+  const projects = new Projects(config)
+  const sessions = new Sessions({
+    config,
+    store,
+    transport,
+    limits: new Limits(store),
+    home,
+    projects,
+    connectors: [],
+  })
+  return { config, store, transport, home, projects, sessions }
+}
+
+test('a message belongs to the session of its thread', async () => {
+  const { store, sessions, home } = await setup()
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+  })
+  assert.equal(
+    sessions.sessionOf({ chatId: PRIMARY_ID, threadId: 7 })?.id,
+    session.id,
+  )
+  assert.equal(
+    sessions.sessionOf({ chatId: PRIMARY_ID, threadId: 8 }),
+    undefined,
+  )
+})
+
+test('in a chat without threads a reply continues the session of the replied message', async () => {
+  const { store, sessions, home } = await setup()
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+  })
+  store.bindMessage({
+    chat_id: PRIMARY_ID,
+    message_id: 50,
+    session_id: session.id,
+    role: 'assistant',
+    claude_uuid: 'u',
+  })
+  assert.equal(
+    sessions.sessionOf({ chatId: PRIMARY_ID, replyToMessageId: 50 })?.id,
+    session.id,
+  )
+  assert.equal(
+    sessions.sessionOf({ chatId: PRIMARY_ID, replyToMessageId: 51 }),
+    undefined,
+  )
+  assert.equal(
+    sessions.sessionOf({ chatId: PRIMARY_ID }),
+    undefined,
+    'a message without a reply starts a new session',
+  )
+})
+
+test('sessions are addressed by the short id shown to the model', async () => {
+  const { store, sessions, home } = await setup()
+  const session = store.createSession({ kind: 'assistant', cwd: home.dir })
+  assert.equal(sessions.resolve(session.id.slice(0, 8)).id, session.id)
+  assert.equal(sessions.resolve(session.id).id, session.id)
+  assert.throws(() => sessions.resolve('deadbeef'), SessionError)
+  assert.throws(
+    () => sessions.resolve(session.id.slice(0, 3)),
+    SessionError,
+    'too short to be a reference',
+  )
+})
+
+test('expired sessions are deleted together with their threads; pinned ones stay', async () => {
+  const { store, sessions, transport, home } = await setup()
+  const now = Date.UTC(2026, 11, 20)
+  store.createSession(
+    {
+      kind: 'assistant',
+      cwd: home.dir,
+      chatId: PRIMARY_ID,
+      threadId: 7,
+      title: 'old',
+    },
+    now - 8 * DAY,
+  )
+  store.createSession(
+    {
+      kind: 'assistant',
+      cwd: home.dir,
+      chatId: PRIMARY_ID,
+      threadId: 8,
+      title: 'fresh',
+    },
+    now - DAY,
+  )
+  store.createSession(
+    {
+      kind: 'executor',
+      cwd: '/w/blog',
+      project: 'blog',
+      chatId: PRIMARY_ID,
+      threadId: 9,
+      pinned: true,
+      title: 'Blog',
+    },
+    now - 90 * DAY,
+  )
+
+  assert.equal(await sessions.sweepExpired(now), 1)
+  assert.deepEqual(transport.deletedThreads, [7])
+  assert.deepEqual(
+    store
+      .listSessions()
+      .map(session => session.title)
+      .toSorted(),
+    ['Blog', 'fresh'],
+  )
+})
+
+test('the time-to-live comes from the configuration', async () => {
+  const { store, sessions, home } = await setup({ SESSION_TTL_DAYS: '30' })
+  const now = Date.UTC(2026, 11, 20)
+  store.createSession(
+    { kind: 'assistant', cwd: home.dir, title: 'eight days old' },
+    now - 8 * DAY,
+  )
+  assert.equal(await sessions.sweepExpired(now), 0)
+})
+
+test('a project gets one pinned main thread named after it', async () => {
+  const { sessions, projects, transport, store } = await setup()
+  const card = projects.create({ slug: 'blog', title: 'Blog' })
+  const first = await sessions.ensureProjectThread(card)
+  const second = await sessions.ensureProjectThread(card)
+  assert.ok(first)
+  assert.equal(second?.id, first.id)
+  assert.deepEqual(transport.created, ['Blog'])
+  assert.equal(first.pinned, 1)
+  assert.equal(first.kind, 'executor')
+  assert.equal(store.findProjectMainSession('blog', PRIMARY_ID)?.id, first.id)
+})
+
+test('renaming a session renames its thread and keeps the project prefix', async () => {
+  const { sessions, store, transport } = await setup()
+  const session = store.createSession({
+    kind: 'executor',
+    cwd: '/w/blog',
+    project: 'blog',
+    chatId: PRIMARY_ID,
+    threadId: 12,
+    title: 'blog · session',
+  })
+  await sessions.rename(session.id, 'mobile layout')
+  assert.equal(store.getSession(session.id)?.title, 'blog · mobile layout')
+  assert.deepEqual(transport.renamed, [
+    { threadId: 12, title: 'blog · mobile layout' },
+  ])
+})
+
+test('the background thread is created once and is exempt from expiry', async () => {
+  const { sessions, transport, store } = await setup()
+  const first = await sessions.backgroundTarget(PRIMARY_ID)
+  const second = await sessions.backgroundTarget(PRIMARY_ID)
+  assert.deepEqual(first, second)
+  assert.deepEqual(transport.created, [t('session.background')])
+  assert.equal(store.listSessions()[0]?.pinned, 1)
+  await sessions.notify('✅ done', { silent: true })
+  assert.deepEqual(transport.sent.at(-1), {
+    target: first,
+    markdown: '✅ done',
+    options: { silent: true },
+  })
+})
+
+test('without threads the gateway still works: targets simply have no thread', async () => {
+  const { sessions, transport } = await setup()
+  transport.threads = false
+  assert.deepEqual(await sessions.backgroundTarget(PRIMARY_ID), {
+    chatId: PRIMARY_ID,
+    threadId: null,
+  })
+})
+
+test('the session list links to threads and says when each session will be deleted', async () => {
+  const { sessions, store, home } = await setup()
+  const now = Date.UTC(2026, 11, 8, 12, 0)
+  store.createSession(
+    {
+      kind: 'assistant',
+      cwd: home.dir,
+      chatId: PRIMARY_ID,
+      threadId: 7,
+      title: 'Calendar',
+    },
+    now,
+  )
+  store.createSession(
+    {
+      kind: 'executor',
+      cwd: '/w/blog',
+      project: 'blog',
+      chatId: PRIMARY_ID,
+      threadId: 9,
+      pinned: true,
+      title: 'Blog',
+    },
+    now,
+  )
+  const listed = sessions.describe(PRIMARY_ID).split('\n')
+  const calendar = listed.find(line => line.includes('[Calendar]')) ?? ''
+  assert.ok(
+    calendar.startsWith(
+      `- [Calendar](https://t.me/test_bot/7) — ${t('sessions.assistant')}, `,
+    ),
+    calendar,
+  )
+  assert.ok(
+    calendar.endsWith(t('sessions.expires', { date: '2026-12-15' })),
+    calendar,
+  )
+  const blog = listed.find(line => line.includes('[Blog]')) ?? ''
+  assert.ok(blog.startsWith('- [Blog](https://t.me/test_bot/9) — blog, '), blog)
+  assert.ok(blog.endsWith(t('sessions.kept')), blog)
+})
+
+test('forking needs a reply to an assistant message', async () => {
+  const { sessions, transport } = await setup()
+  await sessions.commandFork(
+    { chatId: PRIMARY_ID, threadId: 7, messageId: 1, text: '' },
+    '',
+  )
+  assert.equal(transport.sent.at(-1)?.markdown, t('fork.usage'))
+  assert.deepEqual(transport.created, [])
+})
+
+test('a fork is a new thread that resumes the source session at the chosen message', async () => {
+  const { sessions, store, transport, home } = await setup()
+  const source = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    title: 'Plan',
+    claudeSessionId: 'claude-1',
+  })
+  store.bindMessage({
+    chat_id: PRIMARY_ID,
+    message_id: 50,
+    session_id: source.id,
+    role: 'assistant',
+    claude_uuid: 'uuid-50',
+  })
+  await sessions.commandFork(
+    {
+      chatId: PRIMARY_ID,
+      threadId: 7,
+      messageId: 60,
+      text: '',
+      replyToMessageId: 50,
+    },
+    '',
+  )
+
+  const fork = store.listSessions().find(session => session.id !== source.id)
+  assert.ok(fork)
+  assert.equal(fork.title, '⑂ Plan')
+  assert.equal(
+    fork.claude_session_id,
+    null,
+    'the fork gets its own Claude session on its first turn',
+  )
+  assert.deepEqual(store.kvGet(`fork:${fork.id}`), {
+    resume: 'claude-1',
+    at: 'uuid-50',
+  })
+  assert.deepEqual(transport.created, ['⑂ Plan'])
+})
+
+test('/new outside a project thread explains itself instead of guessing', async () => {
+  const { sessions, transport, store, home } = await setup()
+  store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+  })
+  await sessions.commandNew(
+    { chatId: PRIMARY_ID, threadId: 7, messageId: 1, text: '' },
+    '',
+  )
+  assert.equal(transport.sent.at(-1)?.markdown, t('new.notProject'))
+})
+
+test('Linear webhook signatures are verified against the raw body', () => {
+  const body = Buffer.from('{"type":"AgentSessionEvent"}')
+  const signature = createHmac('sha256', 'secret').update(body).digest('hex')
+  assert.equal(verifyLinearSignature(body, signature, 'secret'), true)
+  assert.equal(verifyLinearSignature(body, signature, 'other-secret'), false)
+  assert.equal(
+    verifyLinearSignature(Buffer.from('{"type":"Issue"}'), signature, 'secret'),
+    false,
+  )
+  assert.equal(verifyLinearSignature(body, undefined, 'secret'), false)
+  assert.equal(verifyLinearSignature(body, 'not-hex', 'secret'), false)
+})
+
+test('long text is split at paragraph boundaries', () => {
+  const paragraph = 'word '.repeat(40).trim()
+  const text = Array.from({ length: 10 }, () => paragraph).join('\n\n')
+  const parts = splitText(text, 600)
+  assert.ok(parts.length > 1)
+  assert.ok(parts.every(part => part.length <= 600))
+  assert.equal(parts.join('\n\n'), text, 'nothing is lost or duplicated')
+  assert.deepEqual(splitText('short', 600), ['short'])
+})
+
+test('the launcher passes the environment through stdin and leaves the rest of stdin to the command', () => {
+  const header = encodeEnvironment({ GREETING: 'héllo, wörld', TOKEN: 'a=b c' })
+  const output = execFileSync(
+    `${ROOT_DIR}/deploy/bin/run-as-executor`,
+    ['/bin/sh', '-c', 'echo "$GREETING|$TOKEN"; cat'],
+    {
+      input: `${header}\nthe rest of the input\n`,
+      encoding: 'utf8',
+    },
+  )
+  assert.equal(output, 'héllo, wörld|a=b c\nthe rest of the input\n')
+})

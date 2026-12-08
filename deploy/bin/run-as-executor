@@ -1,0 +1,23 @@
+#!/bin/bash
+# Starts a command with an environment received on stdin.
+#
+# The gateway runs this through sudo as the executor user. The first line of stdin is
+# base64 of NUL-separated NAME=value pairs; the rest of stdin belongs to the command.
+# This way secrets appear neither in the argument list, where any local user could
+# read them, nor on disk, and nothing depends on which variables sudo lets through.
+set -euo pipefail
+
+IFS= read -r header || true
+
+# Project files are shared with the gateway user through the group.
+umask 002
+# Under memory pressure a project process should be killed before the gateway is.
+if [[ -w /proc/self/oom_score_adj ]]; then echo 500 > /proc/self/oom_score_adj || true; fi
+
+while IFS= read -r -d '' pair; do
+  name=${pair%%=*}
+  [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+  export "$pair"
+done < <(printf '%s' "$header" | base64 -d 2>/dev/null)
+
+exec "$@"

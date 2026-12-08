@@ -1,0 +1,39 @@
+{
+  "name": "assistant",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "dev": "node --disable-warning=ExperimentalWarning --watch src/main.ts",
+    "doctor": "node --disable-warning=ExperimentalWarning src/cli.ts doctor",
+    "lint:ox": "oxlint --max-warnings 0",
+    "lint:es": "eslint --max-warnings 0 --cache",
+    "check": "run-p --continue-on-error check:*",
+    "check:code": "run-p --continue-on-error lint:*",
+    "check:format": "oxfmt --check",
+    "check:types": "tsc --noEmit",
+    "check:test": "node --disable-warning=ExperimentalWarning --test \"tests/**/*.test.ts\"",
+    "fix": "run-s fix:*",
+    "fix:code": "run-s \"lint:ox --fix\" \"lint:es --fix\"",
+    "fix:format": "oxfmt --write"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.337",
+    "@grammyjs/auto-retry": "^2.0.2",
+    "grammy": "^1.48.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@govnotech/conventions": "^0.1.1",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "jiti": "^2.7.0",
+    "npm-run-all2": "^9.1.0",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "typescript": "~6.0.3"
+  },
+  "engines": {
+    "node": ">=26"
+  }
+}

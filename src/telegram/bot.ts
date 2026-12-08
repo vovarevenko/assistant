@@ -1,0 +1,345 @@
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { autoRetry } from '@grammyjs/auto-retry'
+import { Bot, type Context } from 'grammy'
+import type { Message } from 'grammy/types'
+
+import type { Config } from '../config.ts'
+import { logger } from '../log.ts'
+import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
+import type { InboundMessage, Sessions } from '../sessions/service.ts'
+import type { Store } from '../store.ts'
+import { t } from '../texts.ts'
+import { describeStranger, senderId } from './access.ts'
+
+const log = logger('bot')
+
+/** The cloud Bot API does not hand out files larger than this. */
+const DOWNLOAD_LIMIT = 20 * 1024 * 1024
+/** At most one report per unknown sender in this period. */
+const STRANGER_QUIET_MS = 10 * 60_000
+
+const COMMANDS = [
+  'sessions',
+  'new',
+  'stop',
+  'fork',
+  'pin',
+  'delete',
+  'status',
+] as const
+
+/** The command menu. Built on demand: the language of the texts is chosen at startup. */
+function commandMenu(): { command: string; description: string }[] {
+  return COMMANDS.map(command => ({
+    command,
+    description: t(`command.${command}`),
+  }))
+}
+
+export interface BotDeps {
+  config: Config
+  store: Store
+}
+
+function safeName(name: string): string {
+  return name.replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(-120) || 'file'
+}
+
+function stamp(now: Date): string {
+  return now.toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+}
+
+/** Creates the bot with access control installed. Handlers are attached by `attachHandlers`. */
+export function createBot(deps: BotDeps): Bot {
+  const { config, store } = deps
+  const bot = new Bot(config.telegram.token)
+  bot.api.config.use(autoRetry())
+  const allowed = new Set(config.telegram.allowedUserIds)
+
+  bot.use(async (ctx, next) => {
+    const id = senderId(ctx.update)
+    if (id !== undefined && allowed.has(id)) {
+      // The assistant talks to the owner in private only; the owner's messages elsewhere are not for it.
+      if (!ctx.chat || ctx.chat.type === 'private') await next()
+      return
+    }
+    // An update from anyone else stops here: it never reaches a model.
+    if (id === undefined) return
+    const suppressed = store.noteUnknownSender(id, STRANGER_QUIET_MS)
+    if (suppressed === undefined) return
+    log.warn('message from an unknown account', { id })
+    await ctx.api
+      .sendMessage(
+        config.telegram.primaryUserId,
+        describeStranger(ctx.update, suppressed, config.owner.timezone),
+      )
+      .catch((error: unknown) => {
+        log.error('cannot report an unknown sender', { error })
+      })
+  })
+
+  bot.catch(failure => {
+    log.error('update handler failed', { error: failure.error })
+  })
+  return bot
+}
+
+/** Saves an attachment into the inbox and returns its path, or a note for the model when it cannot be saved. */
+async function saveAttachment(
+  ctx: Context,
+  config: Config,
+  fileId: string,
+  name: string,
+  size: number | undefined,
+): Promise<string> {
+  if (size !== undefined && size > DOWNLOAD_LIMIT) {
+    return `[Attachment "${name}" is larger than 20 MB, and Telegram does not hand such files to a bot. Ask the owner to put the file into ${config.paths.inbox} or to send a link.]`
+  }
+  try {
+    const file = await ctx.api.getFile(fileId)
+    if (!file.file_path) throw new Error('Telegram did not return a file path')
+    const response = await fetch(
+      `https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`,
+    )
+    if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+    mkdirSync(config.paths.inbox, { recursive: true })
+    const path = join(
+      config.paths.inbox,
+      `${stamp(new Date())}-${safeName(name)}`,
+    )
+    writeFileSync(path, Buffer.from(await response.arrayBuffer()))
+    // The executor user reads the inbox through the shared group.
+    chmodSync(path, 0o664)
+    return `[Attachment saved: ${path}]`
+  } catch (error) {
+    log.warn('cannot save attachment', { error })
+    return `[Attachment "${name}" could not be saved.]`
+  }
+}
+
+function forwardedFrom(message: Message): string | undefined {
+  const origin = message.forward_origin
+  if (!origin) return undefined
+  switch (origin.type) {
+    case 'user':
+      return [origin.sender_user.first_name, origin.sender_user.last_name]
+        .filter(Boolean)
+        .join(' ')
+    case 'hidden_user':
+      return origin.sender_user_name
+    case 'chat':
+      return 'title' in origin.sender_chat ? origin.sender_chat.title : 'a chat'
+    case 'channel':
+      return 'title' in origin.chat ? origin.chat.title : 'a channel'
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Turns a Telegram message into the text an agent receives. Nothing about the account that
+ * sent it is included: every allowed account is the same owner to the model.
+ */
+async function toInbound(
+  ctx: Context,
+  config: Config,
+  message: Message,
+): Promise<InboundMessage | undefined> {
+  const parts: string[] = []
+  const origin = forwardedFrom(message)
+  if (message.forward_origin) {
+    parts.push(
+      origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
+    )
+  }
+  const text = message.text ?? message.caption
+  if (text) parts.push(text)
+
+  if (message.document) {
+    parts.push(
+      await saveAttachment(
+        ctx,
+        config,
+        message.document.file_id,
+        message.document.file_name ?? 'document',
+        message.document.file_size,
+      ),
+    )
+  }
+  const photo = message.photo?.at(-1)
+  if (photo)
+    parts.push(
+      await saveAttachment(
+        ctx,
+        config,
+        photo.file_id,
+        'photo.jpg',
+        photo.file_size,
+      ),
+    )
+  if (message.audio) {
+    parts.push(
+      await saveAttachment(
+        ctx,
+        config,
+        message.audio.file_id,
+        message.audio.file_name ?? 'audio',
+        message.audio.file_size,
+      ),
+    )
+  }
+  if (message.video) {
+    parts.push(
+      await saveAttachment(
+        ctx,
+        config,
+        message.video.file_id,
+        message.video.file_name ?? 'video.mp4',
+        message.video.file_size,
+      ),
+    )
+  }
+  if (message.voice || message.video_note) {
+    parts.push(
+      '[Voice or video message: speech recognition is not connected. Ask the owner to send text.]',
+    )
+  }
+  if (message.location) {
+    const { latitude, longitude } = message.location
+    parts.push(`[Location: ${String(latitude)}, ${String(longitude)}]`)
+  }
+
+  if (parts.length === 0) return undefined
+  return {
+    chatId: message.chat.id,
+    threadId: message.message_thread_id,
+    messageId: message.message_id,
+    text: parts.join('\n\n'),
+    replyToMessageId: message.reply_to_message?.message_id,
+  }
+}
+
+function ref(ctx: Context): InboundMessage | undefined {
+  const message = ctx.message
+  if (!message) return undefined
+  return {
+    chatId: message.chat.id,
+    threadId: message.message_thread_id,
+    messageId: message.message_id,
+    text: '',
+    replyToMessageId: message.reply_to_message?.message_id,
+  }
+}
+
+/** The text after a command, as in `/new fix the footer`. */
+function commandText(ctx: Context): string {
+  return typeof ctx.match === 'string' ? ctx.match.trim() : ''
+}
+
+/** Attaches commands and message handlers. Handlers return at once: a turn runs in the background. */
+export function attachHandlers(
+  bot: Bot,
+  config: Config,
+  sessions: Sessions,
+): void {
+  const answer = (ctx: Context, markdown: string) => {
+    const message = ctx.message
+    if (!message) return Promise.resolve()
+    return sessions.send(
+      { chatId: message.chat.id, threadId: message.message_thread_id },
+      markdown,
+    )
+  }
+  bot.command(['start', 'help'], ctx => {
+    const menu = commandMenu()
+      .map(item => `- /${item.command} — ${item.description}`)
+      .join('\n')
+    return answer(ctx, `${t('help.intro')}\n\n${menu}`)
+  })
+  bot.command('sessions', ctx => answer(ctx, sessions.describe(ctx.chat.id)))
+  bot.command('status', ctx => answer(ctx, sessions.status()))
+  bot.command('stop', async ctx => {
+    const message = ref(ctx)
+    if (!message) return
+    const stopped = await sessions.stop(message)
+    await answer(ctx, t(stopped ? 'stop.stopping' : 'stop.idle'))
+  })
+  bot.command('new', async ctx => {
+    const message = ref(ctx)
+    if (message) await sessions.commandNew(message, commandText(ctx))
+  })
+  bot.command('fork', async ctx => {
+    const message = ref(ctx)
+    if (message) await sessions.commandFork(message, commandText(ctx))
+  })
+  bot.command('pin', async ctx => {
+    const message = ref(ctx)
+    const session = message ? sessions.sessionOf(message) : undefined
+    if (!session) return answer(ctx, t('thread.noSession'))
+    sessions.setPinned(session.id, session.pinned === 0)
+    return answer(ctx, t(session.pinned === 0 ? 'pin.on' : 'pin.off'))
+  })
+  bot.command('delete', async ctx => {
+    const message = ref(ctx)
+    const session = message ? sessions.sessionOf(message) : undefined
+    if (!session) return answer(ctx, t('thread.noSession'))
+    await sessions.remove(session)
+    // In a chat without threads there is no topic to disappear, so confirm in words.
+    if (session.thread_id === null) await answer(ctx, t('delete.done'))
+    return undefined
+  })
+
+  bot.on('callback_query:data', async ctx => {
+    const [prefix, id, decision] = ctx.callbackQuery.data.split(':')
+    const text =
+      prefix === APPROVAL_PREFIX && id
+        ? sessions.approvals.settle(id, decision === 'y')
+        : t('approval.toast.gone')
+    await ctx.answerCallbackQuery({ text })
+  })
+
+  bot.on('stopped_message_generation', async ctx => {
+    const stopped = ctx.update.stopped_message_generation
+    await sessions.stop({
+      chatId: stopped.chat.id,
+      threadId: stopped.message_thread_id,
+      draftId: stopped.draft_id,
+    })
+  })
+
+  bot.on('message', async ctx => {
+    const inbound = await toInbound(ctx, config, ctx.message)
+    if (inbound) await sessions.receive(inbound)
+  })
+}
+
+/** Configures the bot in Telegram and starts long polling. Resolves when polling stops. */
+export async function runBot(bot: Bot): Promise<void> {
+  await bot.init()
+  await bot.api
+    .setMySettings({
+      has_topics_enabled: true,
+      allows_users_to_create_topics: true,
+      has_topic_sidebar: true,
+      can_join_groups: false,
+    })
+    .catch((error: unknown) => {
+      log.warn(
+        'cannot apply bot settings; enable Threaded Mode in @BotFather by hand',
+        { error },
+      )
+    })
+  await bot.api.setMyCommands(commandMenu()).catch((error: unknown) => {
+    log.warn('cannot set bot commands', { error })
+  })
+  log.info('bot started', { username: bot.botInfo.username })
+  await bot.start({
+    allowed_updates: [
+      'message',
+      'callback_query',
+      'stopped_message_generation',
+    ],
+  })
+}

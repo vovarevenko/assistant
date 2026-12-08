@@ -1,0 +1,15 @@
+# Secrets and instance configuration
+.env
+.env.*
+!.env.example
+
+node_modules/
+.eslintcache
+
+# Local runtime data: state, transcripts, the home repository, the workspace
+.data/
+
+# Instructions for agents that work on this repository; the assistant reads them on the
+# server when it changes itself. Tracked even where a global git ignore hides them.
+!AGENTS.md
+!CLAUDE.md

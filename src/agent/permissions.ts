@@ -1,0 +1,124 @@
+import { t } from '../texts.ts'
+
+/**
+ * The permission policy: what an agent does on its own and what waits for the owner.
+ *
+ * Claude Code decides most calls before this code runs: reading, edits inside the working
+ * directories and ordinary sandboxed shell commands are approved by its own rules. What
+ * reaches the gateway is the remainder, and that remainder is classified here.
+ *
+ * Three classes of actions:
+ * 1. reading — always allowed;
+ * 2. changes inside the agent's own area — allowed, reported afterwards;
+ * 3. outward or irreversible actions — only after the owner confirms in Telegram.
+ */
+export type Verdict = 'allow' | 'ask'
+
+/** Gateway tools of the assistant that always need the owner's confirmation. */
+const CONFIRM_GATEWAY_TOOLS = new Set(['project_deploy'])
+
+/** Words in a connector tool name that mark an outward or irreversible action. */
+const RISKY_NAME =
+  /(^|_)(delete|remove|destroy|purge|send|pay|transfer|publish)(_|$)/i
+
+/** File tools reach this code only for a path outside the session's working directories. */
+const FILE_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
+
+const MCP_PREFIX = 'mcp__'
+
+/** Splits `mcp__<server>__<tool>` into its parts. */
+function mcpParts(
+  toolName: string,
+): { server: string; tool: string } | undefined {
+  if (!toolName.startsWith(MCP_PREFIX)) return undefined
+  const rest = toolName.slice(MCP_PREFIX.length)
+  const separator = rest.indexOf('__')
+  if (separator <= 0) return undefined
+  return { server: rest.slice(0, separator), tool: rest.slice(separator + 2) }
+}
+
+/** True when a shell call asks to run outside the sandbox. */
+function leavesSandbox(input: Record<string, unknown>): boolean {
+  return input.dangerouslyDisableSandbox === true
+}
+
+const SHELL_SYNTAX = /[;&|<>`$(){}\\\n]/
+const REPOSITORY_SETUP =
+  /^git\s+(init|clone|remote|worktree|push|branch|config)(\s|$)/
+/** Options and settings through which git can be made to run another program. */
+const GIT_CODE_EXECUTION =
+  /(^|\s)(-c|--config-env|--exec|--upload-pack|--receive-pack|--global|--system)(\s|=|$)|ext::|core\.|alias\.|credential\.|\.helper|filter\.|hooksPath/i
+
+/**
+ * The sandbox protects `.git/config` and the `.git` folder itself, so the git commands
+ * that set a repository up (init, clone, remote, worktree, push -u, local config) cannot
+ * run inside it. They are routine and stay inside the project, so an executor may run
+ * them without the owner — but only as one plain command: no chaining, no substitution,
+ * and none of the options through which git executes other programs.
+ */
+export function isRepositorySetupCommand(command: string): boolean {
+  const text = command.trim()
+  return (
+    REPOSITORY_SETUP.test(text) &&
+    !SHELL_SYNTAX.test(text) &&
+    !GIT_CODE_EXECUTION.test(text)
+  )
+}
+
+/** Policy for the assistant profile. */
+export function classifyAssistantCall(
+  toolName: string,
+  input: Record<string, unknown> = {},
+): Verdict {
+  const mcp = mcpParts(toolName)
+  if (mcp) {
+    if (mcp.server === 'assistant')
+      return CONFIRM_GATEWAY_TOOLS.has(mcp.tool) ? 'ask' : 'allow'
+    return RISKY_NAME.test(mcp.tool) ? 'ask' : 'allow'
+  }
+  // A sandboxed command that a built-in safety check held back still runs inside the sandbox.
+  if (toolName === 'Bash') return leavesSandbox(input) ? 'ask' : 'allow'
+  return FILE_TOOLS.has(toolName) ? 'ask' : 'allow'
+}
+
+/**
+ * Policy for the executor profile. With the sandbox switched off in the configuration,
+ * the unix user boundary is the only guard, and shell commands are not held back.
+ */
+export function classifyExecutorCall(
+  toolName: string,
+  input: Record<string, unknown> = {},
+  sandbox = true,
+): Verdict {
+  const mcp = mcpParts(toolName)
+  if (mcp) return mcp.server === 'bridge' ? 'allow' : 'ask'
+  if (toolName === 'Bash') {
+    if (!sandbox || !leavesSandbox(input)) return 'allow'
+    return typeof input.command === 'string' &&
+      isRepositorySetupCommand(input.command)
+      ? 'allow'
+      : 'ask'
+  }
+  return FILE_TOOLS.has(toolName) ? 'ask' : 'allow'
+}
+
+const PREVIEW_LIMIT = 900
+
+/** Human-readable description of a tool call for the confirmation message. */
+export function describeCall(
+  toolName: string,
+  input: Record<string, unknown>,
+): string {
+  const command = typeof input.command === 'string' ? input.command : undefined
+  const path = typeof input.file_path === 'string' ? input.file_path : undefined
+  const detail = command ?? path ?? JSON.stringify(input, null, 1)
+  const clipped =
+    detail.length > PREVIEW_LIMIT
+      ? `${detail.slice(0, PREVIEW_LIMIT)}…`
+      : detail
+  const note =
+    toolName === 'Bash' && leavesSandbox(input)
+      ? ` (${t('approval.unsandboxed')})`
+      : ''
+  return `${toolName}${note}\n${clipped}`
+}

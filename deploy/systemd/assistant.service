@@ -1,0 +1,37 @@
+# Installed by scripts/bootstrap.sh, which replaces /opt/assistant with the actual path.
+[Unit]
+Description=Personal assistant gateway
+After=network-online.target
+Wants=network-online.target
+# Restart forever: the gateway is the owner's only way to reach the assistant.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=assistant
+Group=assistant
+SupplementaryGroups=workspace
+WorkingDirectory=/opt/assistant
+Environment=NODE_ENV=production
+# Puts the previous version back if an update cannot start.
+ExecStartPre=/opt/assistant/scripts/preflight.sh
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/assistant/src/main.ts
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+# SIGTERM goes to the gateway, which stops its sessions; whatever is left is killed afterwards.
+KillMode=mixed
+# Files in the workspace are shared with the executor user through the group.
+UMask=0002
+LimitNOFILE=65536
+# A runaway build in a project must be the one to die, and must not take the gateway with it.
+OOMScoreAdjust=-300
+OOMPolicy=continue
+# The limits cover the gateway and every process it starts. Sized for a 4 GB server.
+MemoryHigh=3200M
+MemoryMax=3600M
+# No sandboxing directives here on purpose: NoNewPrivileges would break sudo for the executor,
+# and namespace or /proc restrictions would break bubblewrap.
+
+[Install]
+WantedBy=multi-user.target

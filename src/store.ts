@@ -1,0 +1,486 @@
+import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+
+export type SessionKind = 'assistant' | 'executor'
+export type SessionStatus = 'idle' | 'running' | 'deleted'
+
+/** One conversation with an agent: one Telegram thread, one Claude session lineage. */
+export interface SessionRow {
+  id: string
+  kind: SessionKind
+  /** Project slug for executor sessions; null for assistant sessions. */
+  project: string | null
+  chat_id: number | null
+  /** Telegram topic id; null for headless sessions and for chats without topics. */
+  thread_id: number | null
+  claude_session_id: string | null
+  title: string
+  status: SessionStatus
+  /** 1 = exempt from the idle time-to-live (project main threads, the background thread). */
+  pinned: number
+  model: string | null
+  effort: string | null
+  ultracode: number
+  cwd: string
+  /** Linear issue this session works on, if any. */
+  task_id: string | null
+  linear_session_id: string | null
+  /** Assistant session that started this one and wants to hear when a turn finishes. */
+  parent_id: string | null
+  summary: string
+  created_at: number
+  last_activity_at: number
+}
+
+export interface MessageRow {
+  chat_id: number
+  message_id: number
+  session_id: string
+  role: 'user' | 'assistant'
+  /** Claude message uuid of the assistant turn; the fork point for this Telegram message. */
+  claude_uuid: string | null
+  created_at: number
+}
+
+/** Cached copy of a Linear issue delegated to the assistant. */
+export interface TaskRow {
+  id: string
+  identifier: string
+  title: string
+  url: string
+  description: string
+  state_type: string
+  team_id: string
+  due_date: string | null
+  linear_project_id: string | null
+  updated_at: string
+  last_run_at: number | null
+  last_outcome: string | null
+  running: number
+}
+
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    project TEXT,
+    chat_id INTEGER,
+    thread_id INTEGER,
+    claude_session_id TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'idle',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    model TEXT,
+    effort TEXT,
+    ultracode INTEGER NOT NULL DEFAULT 0,
+    cwd TEXT NOT NULL,
+    task_id TEXT,
+    linear_session_id TEXT,
+    parent_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    last_activity_at INTEGER NOT NULL
+  );
+  CREATE INDEX sessions_thread ON sessions (chat_id, thread_id);
+  CREATE INDEX sessions_task ON sessions (task_id);
+
+  CREATE TABLE messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    claude_uuid TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+  );
+  CREATE INDEX messages_session ON messages (session_id);
+
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    identifier TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    state_type TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    due_date TEXT,
+    linear_project_id TEXT,
+    updated_at TEXT NOT NULL,
+    last_run_at INTEGER,
+    last_outcome TEXT,
+    running INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+  CREATE TABLE senders (
+    user_id INTEGER PRIMARY KEY,
+    last_alert_at INTEGER NOT NULL,
+    suppressed INTEGER NOT NULL DEFAULT 0
+  );
+  `,
+]
+
+const SESSION_COLUMNS = new Set<keyof SessionRow>([
+  'project',
+  'chat_id',
+  'thread_id',
+  'claude_session_id',
+  'title',
+  'status',
+  'pinned',
+  'model',
+  'effort',
+  'ultracode',
+  'cwd',
+  'task_id',
+  'linear_session_id',
+  'parent_id',
+  'summary',
+  'last_activity_at',
+])
+
+export interface NewSession {
+  kind: SessionKind
+  cwd: string
+  title?: string
+  project?: string | null
+  chatId?: number | null
+  threadId?: number | null
+  pinned?: boolean
+  model?: string | null
+  effort?: string | null
+  ultracode?: boolean
+  taskId?: string | null
+  linearSessionId?: string | null
+  parentId?: string | null
+  claudeSessionId?: string | null
+}
+
+/** All persistent gateway state. Everything here is a cache or a binding; tasks live in Linear. */
+export class Store {
+  private readonly db: DatabaseSync
+
+  constructor(path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
+    this.db = new DatabaseSync(path)
+    this.db.exec(
+      'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;',
+    )
+    this.migrate()
+    // A turn cannot survive a restart of the gateway, so nothing is running at boot.
+    this.db.exec(
+      `UPDATE sessions SET status = 'idle' WHERE status = 'running'; UPDATE tasks SET running = 0;`,
+    )
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  private migrate(): void {
+    const row = this.db.prepare('PRAGMA user_version').get() as {
+      user_version: number
+    }
+    for (const [version, migration] of MIGRATIONS.entries()) {
+      if (version < row.user_version) continue
+      this.db.exec('BEGIN')
+      try {
+        this.db.exec(migration)
+        this.db.exec(`PRAGMA user_version = ${String(version + 1)}`)
+        this.db.exec('COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
+  }
+
+  private all<T>(sql: string, ...params: SQLInputValue[]): T[] {
+    return this.db.prepare(sql).all(...params) as T[]
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- names the row shape of the query at the call site
+  private get<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...params) as T | undefined
+  }
+
+  /** The row a statement has just written. */
+  private written<T>(row: T | undefined): T {
+    if (row === undefined) throw new Error('a row just written is missing')
+    return row
+  }
+
+  private run(sql: string, ...params: SQLInputValue[]): void {
+    this.db.prepare(sql).run(...params)
+  }
+
+  // --- Sessions ---------------------------------------------------------------------------
+
+  createSession(input: NewSession, now: number = Date.now()): SessionRow {
+    const id = randomUUID()
+    this.run(
+      `INSERT INTO sessions (id, kind, project, chat_id, thread_id, claude_session_id, title, pinned, model,
+         effort, ultracode, cwd, task_id, linear_session_id, parent_id, created_at, last_activity_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.kind,
+      input.project ?? null,
+      input.chatId ?? null,
+      input.threadId ?? null,
+      input.claudeSessionId ?? null,
+      input.title ?? '',
+      input.pinned ? 1 : 0,
+      input.model ?? null,
+      input.effort ?? null,
+      input.ultracode ? 1 : 0,
+      input.cwd,
+      input.taskId ?? null,
+      input.linearSessionId ?? null,
+      input.parentId ?? null,
+      now,
+      now,
+    )
+    return this.written(this.getSession(id))
+  }
+
+  getSession(id: string): SessionRow | undefined {
+    return this.get<SessionRow>(
+      `SELECT * FROM sessions WHERE id = ? AND status != 'deleted'`,
+      id,
+    )
+  }
+
+  findSessionByThread(
+    chatId: number,
+    threadId: number,
+  ): SessionRow | undefined {
+    return this.get<SessionRow>(
+      `SELECT * FROM sessions WHERE chat_id = ? AND thread_id = ? AND status != 'deleted'
+       ORDER BY created_at DESC LIMIT 1`,
+      chatId,
+      threadId,
+    )
+  }
+
+  findSessionByTask(taskId: string): SessionRow | undefined {
+    return this.get<SessionRow>(
+      `SELECT * FROM sessions WHERE task_id = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1`,
+      taskId,
+    )
+  }
+
+  findSessionByLinearSession(linearSessionId: string): SessionRow | undefined {
+    return this.get<SessionRow>(
+      `SELECT * FROM sessions WHERE linear_session_id = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1`,
+      linearSessionId,
+    )
+  }
+
+  /** The pinned main session of a project in a chat: the thread named after the project. */
+  findProjectMainSession(
+    project: string,
+    chatId: number,
+  ): SessionRow | undefined {
+    return this.get<SessionRow>(
+      `SELECT * FROM sessions WHERE project = ? AND chat_id = ? AND pinned = 1 AND status != 'deleted'
+       ORDER BY created_at ASC LIMIT 1`,
+      project,
+      chatId,
+    )
+  }
+
+  listSessions(): SessionRow[] {
+    return this.all<SessionRow>(
+      `SELECT * FROM sessions WHERE status != 'deleted' ORDER BY last_activity_at DESC`,
+    )
+  }
+
+  /** Sessions that were idle since before `cutoff` and are not exempt from the time-to-live. */
+  expiredSessions(cutoff: number): SessionRow[] {
+    return this.all<SessionRow>(
+      `SELECT * FROM sessions WHERE status = 'idle' AND pinned = 0 AND last_activity_at < ?`,
+      cutoff,
+    )
+  }
+
+  updateSession(id: string, patch: Partial<SessionRow>): void {
+    // A field passed as `undefined` is left as it is, like a field that was not passed.
+    const entries = (
+      Object.entries(patch) as [string, SQLInputValue | undefined][]
+    ).filter(
+      ([column, value]) =>
+        SESSION_COLUMNS.has(column as keyof SessionRow) && value !== undefined,
+    )
+    if (entries.length === 0) return
+    const assignments = entries.map(([column]) => `${column} = ?`).join(', ')
+    this.run(
+      `UPDATE sessions SET ${assignments} WHERE id = ?`,
+      ...entries.map(([, value]) => value as SQLInputValue),
+      id,
+    )
+  }
+
+  /** Marks a session deleted and forgets its message bindings. The row stays for the audit trail. */
+  deleteSession(id: string): void {
+    this.run(`UPDATE sessions SET status = 'deleted' WHERE id = ?`, id)
+    this.run(`DELETE FROM messages WHERE session_id = ?`, id)
+  }
+
+  renameProject(oldSlug: string, newSlug: string, newCwd: string): void {
+    // The Claude transcript is stored under the old directory name, so the session cannot be resumed.
+    this.run(
+      `UPDATE sessions SET project = ?, cwd = ?, claude_session_id = NULL WHERE project = ? AND status != 'deleted'`,
+      newSlug,
+      newCwd,
+      oldSlug,
+    )
+  }
+
+  // --- Telegram message bindings ----------------------------------------------------------
+
+  bindMessage(
+    row: Omit<MessageRow, 'created_at'>,
+    now: number = Date.now(),
+  ): void {
+    this.run(
+      `INSERT OR REPLACE INTO messages (chat_id, message_id, session_id, role, claude_uuid, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      row.chat_id,
+      row.message_id,
+      row.session_id,
+      row.role,
+      row.claude_uuid,
+      now,
+    )
+  }
+
+  findMessage(chatId: number, messageId: number): MessageRow | undefined {
+    return this.get<MessageRow>(
+      `SELECT * FROM messages WHERE chat_id = ? AND message_id = ?`,
+      chatId,
+      messageId,
+    )
+  }
+
+  // --- Task cache -------------------------------------------------------------------------
+
+  /** Stores the current state of an issue and returns its row, run history included. */
+  upsertTask(
+    task: Omit<TaskRow, 'last_run_at' | 'last_outcome' | 'running'>,
+  ): TaskRow {
+    this.run(
+      `INSERT INTO tasks (id, identifier, title, url, description, state_type, team_id, due_date,
+         linear_project_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET identifier = excluded.identifier, title = excluded.title,
+         url = excluded.url, description = excluded.description, state_type = excluded.state_type,
+         team_id = excluded.team_id, due_date = excluded.due_date,
+         linear_project_id = excluded.linear_project_id, updated_at = excluded.updated_at`,
+      task.id,
+      task.identifier,
+      task.title,
+      task.url,
+      task.description,
+      task.state_type,
+      task.team_id,
+      task.due_date,
+      task.linear_project_id,
+      task.updated_at,
+    )
+    return this.written(this.getTask(task.id))
+  }
+
+  getTask(id: string): TaskRow | undefined {
+    return this.get<TaskRow>(`SELECT * FROM tasks WHERE id = ?`, id)
+  }
+
+  listTasks(): TaskRow[] {
+    return this.all<TaskRow>(
+      `SELECT * FROM tasks ORDER BY due_date IS NULL, due_date, identifier`,
+    )
+  }
+
+  /** Drops cached tasks that are no longer delegated to the assistant or are closed. */
+  retainTasks(ids: string[]): void {
+    if (ids.length === 0) {
+      this.run(`DELETE FROM tasks WHERE running = 0`)
+      return
+    }
+    const marks = ids.map(() => '?').join(', ')
+    this.run(
+      `DELETE FROM tasks WHERE running = 0 AND id NOT IN (${marks})`,
+      ...ids,
+    )
+  }
+
+  markTaskRunning(id: string, running: boolean): void {
+    this.run(`UPDATE tasks SET running = ? WHERE id = ?`, running ? 1 : 0, id)
+  }
+
+  markTaskRun(id: string, outcome: string, now: number = Date.now()): void {
+    this.run(
+      `UPDATE tasks SET running = 0, last_run_at = ?, last_outcome = ? WHERE id = ?`,
+      now,
+      outcome,
+      id,
+    )
+  }
+
+  // --- Key-value --------------------------------------------------------------------------
+
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- names the shape the caller stored under the key
+  kvGet<T>(key: string): T | undefined {
+    const row = this.get<{ value: string }>(
+      `SELECT value FROM kv WHERE key = ?`,
+      key,
+    )
+    return row ? (JSON.parse(row.value) as T) : undefined
+  }
+
+  kvSet(key: string, value: unknown): void {
+    this.run(
+      `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      key,
+      JSON.stringify(value),
+    )
+  }
+
+  kvDelete(key: string): void {
+    this.run(`DELETE FROM kv WHERE key = ?`, key)
+  }
+
+  // --- Unknown senders --------------------------------------------------------------------
+
+  /**
+   * Rate-limits alerts about one unknown sender. Returns how many of their messages were
+   * swallowed since the previous alert when an alert is due, or `undefined` to stay silent.
+   */
+  noteUnknownSender(
+    userId: number,
+    quietMs: number,
+    now: number = Date.now(),
+  ): number | undefined {
+    const row = this.get<{ last_alert_at: number; suppressed: number }>(
+      `SELECT last_alert_at, suppressed FROM senders WHERE user_id = ?`,
+      userId,
+    )
+    if (row && now - row.last_alert_at < quietMs) {
+      this.run(
+        `UPDATE senders SET suppressed = suppressed + 1 WHERE user_id = ?`,
+        userId,
+      )
+      return undefined
+    }
+    this.run(
+      `INSERT INTO senders (user_id, last_alert_at, suppressed) VALUES (?, ?, 0)
+       ON CONFLICT (user_id) DO UPDATE SET last_alert_at = excluded.last_alert_at, suppressed = 0`,
+      userId,
+      now,
+    )
+    return row?.suppressed ?? 0
+  }
+}

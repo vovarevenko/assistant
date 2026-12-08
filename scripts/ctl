@@ -1,0 +1,48 @@
+#!/bin/bash
+# Day-to-day commands for the administrator of the server.
+#
+#   scripts/ctl doctor        check that everything the gateway needs is in place
+#   scripts/ctl start|stop|restart|status
+#   scripts/ctl logs          follow the gateway log
+#   scripts/ctl update        update to the newest commit of the branch and restart
+#   scripts/ctl linear-url    print the link that installs the Linear application
+#   scripts/ctl backup [dir]  collect everything that is not under git into one directory
+#
+# Commands that touch the gateway's files run as the gateway user with its home directory,
+# so they behave the same under the classic sudo and under sudo-rs.
+set -euo pipefail
+
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+GATEWAY_USER=assistant
+NODE=(node --disable-warning=ExperimentalWarning)
+
+as_gateway() {
+  sudo -u "$GATEWAY_USER" env HOME="$(getent passwd "$GATEWAY_USER" | cut -d: -f6)" "$@"
+}
+
+case "${1:-}" in
+  doctor)
+    cd "$ROOT" && as_gateway "${NODE[@]}" "$ROOT/src/cli.ts" doctor
+    ;;
+  linear-url)
+    cd "$ROOT" && as_gateway "${NODE[@]}" "$ROOT/src/cli.ts" linear-url
+    ;;
+  update)
+    as_gateway "$ROOT/scripts/update.sh"
+    ;;
+  backup)
+    if [[ -n "${2:-}" ]]; then sudo "$ROOT/scripts/backup-export.sh" "$2"; else sudo "$ROOT/scripts/backup-export.sh"; fi
+    ;;
+  start | stop | restart | status)
+    sudo systemctl "$1" assistant
+    ;;
+  logs)
+    sudo journalctl --unit assistant --follow
+    ;;
+  *)
+    sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

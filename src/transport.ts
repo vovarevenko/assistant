@@ -1,0 +1,47 @@
+/** Where a message goes: a chat and, when the chat has threads, one thread of it. */
+export interface ChatTarget {
+  chatId: number
+  threadId?: number | null
+}
+
+export interface Button {
+  text: string
+  /** Callback payload, at most 64 bytes. */
+  data: string
+}
+
+export interface SendOptions {
+  /** Deliver without a notification sound. */
+  silent?: boolean
+  buttons?: Button[][]
+}
+
+/**
+ * The chat side of the gateway, as the session logic sees it. Telegram implements it;
+ * tests replace it with a recorder.
+ */
+export interface Transport {
+  /** Creates a thread and returns its id, or `undefined` when the chat cannot have threads. */
+  createThread(chatId: number, title: string): Promise<number | undefined>
+  renameThread(chatId: number, threadId: number, title: string): Promise<void>
+  /** Deletes a thread together with every message in it. */
+  deleteThread(chatId: number, threadId: number): Promise<void>
+  /** Link that opens the thread, when the platform has one. */
+  threadLink(threadId: number): string | undefined
+  /** Sends Markdown text, split into several messages when it is long. Returns the message ids. */
+  send(
+    target: ChatTarget,
+    markdown: string,
+    options?: SendOptions,
+  ): Promise<number[]>
+  /** Replaces the text and the buttons of a message sent earlier. */
+  edit(
+    chatId: number,
+    messageId: number,
+    markdown: string,
+    buttons?: Button[][],
+  ): Promise<void>
+  /** Shows or updates an ephemeral draft of the answer being generated. */
+  draft(target: ChatTarget, draftId: number, markdown: string): Promise<void>
+  sendFile(target: ChatTarget, path: string, caption?: string): Promise<number>
+}

@@ -1,0 +1,348 @@
+import {
+  type Options,
+  type Query,
+  query,
+  type SDKMessage,
+  type SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk'
+
+import { recordUsage } from '../agent/usage.ts'
+import type { Limits } from '../limits.ts'
+import { logger } from '../log.ts'
+import type { ChatTarget, Transport } from '../transport.ts'
+
+const log = logger('live')
+
+/** Who caused a turn. Decides where the result is reported. */
+export type TurnOrigin = 'owner' | 'assistant' | 'scheduler'
+
+export interface TurnInput {
+  text: string
+  origin: TurnOrigin
+}
+
+export interface TurnOutcome {
+  ok: boolean
+  interrupted: boolean
+  /** Final text of the turn. For a failed turn: the reason, never empty. */
+  text: string
+  /** Uuid of the last assistant message: the point a fork of this turn starts from. */
+  claudeUuid: string | null
+  durationMs: number
+  /** The inputs this turn answered: usually one, more when messages arrived mid-turn. */
+  inputs: TurnInput[]
+  /** The process died before Claude Code reported a session: typically a transcript that no longer exists. */
+  neverStarted: boolean
+}
+
+export interface LiveSessionOptions {
+  sessionId: string
+  options: Options
+  transport: Transport
+  limits: Limits
+  /** How long the process stays warm after a turn, waiting for a follow-up. */
+  keepAliveMs: number
+  draftId: number
+  /** Where drafts go right now; `undefined` for a session without a chat. */
+  target(): ChatTarget | undefined
+  onClaudeSession(claudeSessionId: string): void
+  onTurnEnd(outcome: TurnOutcome): Promise<void>
+  onClosed(): void
+}
+
+const DRAFT_INTERVAL_MS = 1_500
+/** A draft disappears after 30 seconds without an update. */
+const DRAFT_REFRESH_MS = 20_000
+const DRAFT_TEXT_LIMIT = 3_500
+
+/** Keeps the ephemeral "answer in progress" draft in the chat up to date. */
+class DraftStream {
+  private text = ''
+  private status = ''
+  private sent = ''
+  private sentAt = 0
+  private timer: NodeJS.Timeout | null = null
+  private readonly send: (body: string) => Promise<void>
+
+  constructor(send: (body: string) => Promise<void>) {
+    this.send = send
+  }
+
+  start(): void {
+    this.flush()
+    this.timer = setInterval(() => {
+      this.flush()
+    }, DRAFT_INTERVAL_MS)
+  }
+
+  setText(text: string): void {
+    this.text = text
+  }
+
+  setStatus(status: string): void {
+    this.status = status
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+  }
+
+  private body(): string {
+    const text =
+      this.text.length > DRAFT_TEXT_LIMIT
+        ? `…${this.text.slice(-DRAFT_TEXT_LIMIT)}`
+        : this.text
+    return [text.trim(), this.status ? `_${this.status}_` : '']
+      .filter(Boolean)
+      .join('\n\n')
+  }
+
+  private flush(): void {
+    const body = this.body()
+    const now = Date.now()
+    if (body === this.sent && now - this.sentAt < DRAFT_REFRESH_MS) return
+    this.sent = body
+    this.sentAt = now
+    // A draft is a preview: a failed update is not worth interrupting the turn for.
+    this.send(body).catch((error: unknown) => {
+      log.debug('draft update failed', { error })
+    })
+  }
+}
+
+interface StreamEvent {
+  type: string
+  delta?: { type: string; text?: string }
+  content_block?: { type: string; name?: string }
+}
+
+interface ContentBlock {
+  type: string
+  text?: string
+  name?: string
+}
+
+/**
+ * One running Claude Code process bound to a session. Inputs are streamed in, so a message
+ * that arrives mid-turn joins the running turn, and the process stays warm for a while
+ * after a turn to answer a follow-up without a cold start.
+ */
+export class LiveSession {
+  private readonly opts: LiveSessionOptions
+  private readonly queue: TurnInput[] = []
+  private readonly inflight: TurnInput[] = []
+  private wake: (() => void) | null = null
+  private idleTimer: NodeJS.Timeout | null = null
+  private stream: Query | null = null
+  private draft: DraftStream | null = null
+  private closed = false
+  private started = false
+  private interrupted = false
+  private turnStartedAt = 0
+  private blockText = ''
+  private lastText = ''
+  private lastUuid: string | null = null
+
+  constructor(opts: LiveSessionOptions) {
+    this.opts = opts
+  }
+
+  get busy(): boolean {
+    return this.inflight.length > 0 || this.queue.length > 0
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  start(): void {
+    void this.run()
+  }
+
+  push(input: TurnInput): void {
+    if (this.closed) throw new Error('session process is closed')
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = null
+    this.queue.push(input)
+    this.wake?.()
+  }
+
+  /** Stops the running turn. The session stays open and can be told what to do instead. */
+  async interrupt(): Promise<void> {
+    if (this.inflight.length === 0) return
+    this.interrupted = true
+    await this.stream?.interrupt().catch((error: unknown) => {
+      log.warn('interrupt failed', { session: this.opts.sessionId, error })
+    })
+  }
+
+  /** Ends the input stream: the process finishes and exits. */
+  close(): void {
+    this.closed = true
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.wake?.()
+  }
+
+  private async *inputs(): AsyncGenerator<SDKUserMessage> {
+    let next = await this.take()
+    while (next) {
+      if (this.inflight.length === 0) this.beginTurn()
+      this.inflight.push(next)
+      yield {
+        type: 'user',
+        message: { role: 'user', content: next.text },
+        parent_tool_use_id: null,
+      }
+      // oxlint-disable-next-line no-await-in-loop -- inputs are handed over one by one, as they arrive
+      next = await this.take()
+    }
+  }
+
+  private take(): Promise<TurnInput | undefined> {
+    return new Promise(resolve => {
+      const attempt = () => {
+        const next = this.queue.shift()
+        if (next) {
+          this.wake = null
+          resolve(next)
+        } else if (this.closed) {
+          this.wake = null
+          resolve(undefined)
+        } else {
+          this.wake = attempt
+        }
+      }
+      attempt()
+    })
+  }
+
+  private beginTurn(): void {
+    this.interrupted = false
+    this.turnStartedAt = Date.now()
+    this.blockText = ''
+    this.lastText = ''
+    const target = this.opts.target()
+    if (!target) return
+    this.draft = new DraftStream(body =>
+      this.opts.transport.draft(target, this.opts.draftId, body),
+    )
+    this.draft.start()
+  }
+
+  private async run(): Promise<void> {
+    try {
+      this.stream = query({ prompt: this.inputs(), options: this.opts.options })
+      for await (const message of this.stream) await this.handle(message)
+    } catch (error) {
+      log.error('session process failed', {
+        session: this.opts.sessionId,
+        error,
+      })
+      if (this.inflight.length > 0) {
+        const reason = error instanceof Error ? error.message : String(error)
+        await this.endTurn(false, `session process failed: ${reason}`)
+      }
+    } finally {
+      this.closed = true
+      this.draft?.stop()
+      if (this.idleTimer) clearTimeout(this.idleTimer)
+      this.opts.onClosed()
+    }
+  }
+
+  private async handle(message: SDKMessage): Promise<void> {
+    switch (message.type) {
+      case 'system':
+        if (message.subtype === 'init') {
+          this.started = true
+          this.opts.onClaudeSession(message.session_id)
+        }
+        break
+      case 'stream_event':
+        // Sub-agent output is not the answer: only the main thread is streamed to the chat.
+        if (message.parent_tool_use_id === null)
+          this.onStreamEvent(message.event as StreamEvent)
+        break
+      case 'assistant':
+        if (message.parent_tool_use_id === null) {
+          this.lastUuid = message.uuid
+          const blocks = message.message.content as ContentBlock[]
+          const text = blocks
+            .filter(block => block.type === 'text' && block.text)
+            .map(block => block.text)
+            .join('\n\n')
+          if (text) this.lastText = text
+        }
+        break
+      case 'rate_limit_event':
+        this.opts.limits.recordEvent(message.rate_limit_info)
+        break
+      case 'result': {
+        if (message.subtype === 'success') {
+          await this.endTurn(!message.is_error, message.result || this.lastText)
+        } else if (this.interrupted) {
+          // A stopped turn ends as an error of the process; what matters is the text written so far.
+          await this.endTurn(false, this.lastText)
+        } else {
+          const errors = message.errors.join('; ')
+          await this.endTurn(
+            false,
+            `turn not completed (${message.subtype})${errors ? `: ${errors}` : ''}`,
+          )
+        }
+        if (this.stream) void recordUsage(this.stream, this.opts.limits)
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  private onStreamEvent(event: StreamEvent): void {
+    if (!this.draft) return
+    if (event.type === 'content_block_start') {
+      if (event.content_block?.type === 'text') {
+        this.blockText = ''
+        this.draft.setStatus('')
+      } else if (event.content_block?.type === 'tool_use') {
+        this.draft.setStatus(`${event.content_block.name ?? 'tool'}…`)
+      }
+    } else if (
+      event.type === 'content_block_delta' &&
+      event.delta?.type === 'text_delta'
+    ) {
+      this.blockText += event.delta.text ?? ''
+      this.draft.setText(this.blockText)
+    }
+  }
+
+  private async endTurn(ok: boolean, text: string): Promise<void> {
+    this.draft?.stop()
+    this.draft = null
+    const inputs = this.inflight.splice(0)
+    const failed = !ok && !this.interrupted
+    const outcome: TurnOutcome = {
+      ok: ok && !this.interrupted,
+      interrupted: this.interrupted,
+      text: text || (failed ? 'turn failed without a message' : ''),
+      claudeUuid: this.lastUuid,
+      durationMs: Date.now() - this.turnStartedAt,
+      inputs,
+      neverStarted: !this.started,
+    }
+    try {
+      await this.opts.onTurnEnd(outcome)
+    } catch (error) {
+      log.error('turn end handler failed', {
+        session: this.opts.sessionId,
+        error,
+      })
+    }
+    if (!this.closed && this.queue.length === 0) {
+      this.idleTimer = setTimeout(() => {
+        this.close()
+      }, this.opts.keepAliveMs)
+    }
+  }
+}
