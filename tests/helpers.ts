@@ -12,7 +12,6 @@ export const SECOND_ID = 222_000_222
 export const BASE_ENV: Record<string, string> = {
   ASSISTANT_NAME: 'Marta',
   ASSISTANT_ALIASES: 'Mart, Martie',
-  OWNER_NAME: 'Testoslav',
   OWNER_TIMEZONE: 'Europe/Berlin',
   TELEGRAM_BOT_TOKEN: '123:test-token',
   TELEGRAM_ALLOWED_USER_IDS: [PRIMARY_ID, SECOND_ID].join(', '),

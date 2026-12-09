@@ -30,7 +30,7 @@ test('missing required values are reported together', () => {
     () => parseConfig({ ASSISTANT_NAME: 'Marta' }, '/repo'),
     (error: unknown) => {
       assert.ok(error instanceof ConfigError)
-      assert.match(error.message, /OWNER_NAME/)
+      assert.match(error.message, /TELEGRAM_ALLOWED_USER_IDS/)
       assert.match(error.message, /TELEGRAM_BOT_TOKEN/)
       assert.match(error.message, /CLAUDE_CODE_OAUTH_TOKEN/)
       return true

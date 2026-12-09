@@ -19,7 +19,6 @@ const EnvSchema = z.object({
   ASSISTANT_NAME: z.string().min(1),
   ASSISTANT_ALIASES: z.string().default(''),
   ASSISTANT_LANGUAGE: z.string().default('ru'),
-  OWNER_NAME: z.string().min(1),
   OWNER_TIMEZONE: z.string().default('UTC'),
 
   TELEGRAM_BOT_TOKEN: z.string().min(1),
@@ -87,7 +86,7 @@ export interface Config {
     model: string
     effort: Effort
   }
-  owner: { name: string; timezone: string }
+  owner: { timezone: string }
   telegram: { token: string; allowedUserIds: number[]; primaryUserId: number }
   claude: { oauthToken: string; executable?: string }
   models: {
@@ -152,7 +151,6 @@ export class ConfigError extends Error {}
 /** Variables without which the gateway cannot start. Their absence is reported in one message. */
 const REQUIRED = [
   'ASSISTANT_NAME',
-  'OWNER_NAME',
   'TELEGRAM_BOT_TOKEN',
   'TELEGRAM_ALLOWED_USER_IDS',
   'CLAUDE_CODE_OAUTH_TOKEN',
@@ -240,7 +238,7 @@ export function parseConfig(
       model: e.ASSISTANT_MODEL,
       effort: e.ASSISTANT_EFFORT,
     },
-    owner: { name: e.OWNER_NAME, timezone: e.OWNER_TIMEZONE },
+    owner: { timezone: e.OWNER_TIMEZONE },
     telegram: {
       token: e.TELEGRAM_BOT_TOKEN,
       allowedUserIds,

@@ -13,8 +13,9 @@ import { formatZoned } from '../time.ts'
  * Builds the text appended to Claude Code's system prompt: the instructions from
  * `prompts/` followed by the facts of the moment.
  *
- * Privacy rule: nothing about the Telegram account that is talking goes in here — no user id,
- * name or username. Every allowed account is the same owner to the model, named by `OWNER_NAME`.
+ * Privacy rule: nothing about the person who is talking goes in here — no Telegram user id,
+ * name or username, and no name from the configuration. Every allowed account is the same
+ * owner to the model, and the model works without knowing what the owner is called.
  */
 
 function template(
@@ -41,7 +42,6 @@ function commonValues(config: Config): Record<string, string> {
       config.assistant.aliases.length > 0
         ? config.assistant.aliases.join(', ')
         : '—',
-    owner_name: config.owner.name,
     language: config.assistant.language,
     ttl_days: String(config.sessions.ttlDays),
     timezone: config.owner.timezone,

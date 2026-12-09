@@ -87,8 +87,9 @@ test('the report about an unknown sender carries who wrote and what', () => {
   }
 })
 
-test('nothing about the Telegram account reaches the assistant prompt', () => {
-  const config = testConfig()
+test('nothing about the Telegram account or the owner reaches the assistant prompt', () => {
+  // A name left in `.env` by an earlier version is not passed on.
+  const config = testConfig({ OWNER_NAME: 'Testoslav' })
   const store = new Store(':memory:')
   const session = store.createSession({
     kind: 'assistant',
@@ -122,6 +123,7 @@ test('nothing about the Telegram account reaches the assistant prompt', () => {
   for (const forbidden of [
     String(PRIMARY_ID),
     String(SECOND_ID),
+    'Testoslav',
     config.telegram.token,
     config.claude.oauthToken,
   ]) {
@@ -130,10 +132,6 @@ test('nothing about the Telegram account reaches the assistant prompt', () => {
       `the prompt must not contain ${forbidden}`,
     )
   }
-  assert.ok(
-    prompt.includes(config.owner.name),
-    'the owner is named by OWNER_NAME',
-  )
   assert.ok(prompt.includes(config.assistant.name))
   assert.ok(
     prompt.includes('Second account'),
@@ -178,7 +176,6 @@ test('the executor prompt has project context and no personal context', () => {
   assert.ok(!prompt.includes(session.title), 'the session does not list itself')
   for (const forbidden of [
     String(PRIMARY_ID),
-    config.owner.name,
     config.assistant.name,
     'A personal note',
     config.paths.home,

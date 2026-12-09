@@ -265,7 +265,7 @@ sudo nano /opt/assistant/.env
 | Переменная                                                     | Значение                                              |
 | -------------------------------------------------------------- | ----------------------------------------------------- |
 | `ASSISTANT_NAME`, `ASSISTANT_ALIASES`                          | имя ассистента и обращения, на которые он откликается |
-| `OWNER_NAME`, `OWNER_TIMEZONE`                                 | как он называет вас и ваш часовой пояс                |
+| `OWNER_TIMEZONE`                                               | ваш часовой пояс                                      |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`              | из шага 10                                            |
 | `CLAUDE_CODE_OAUTH_TOKEN`                                      | из шага 11                                            |
 | `GITHUB_TOKEN`, `HOME_REPO`, `GIT_USER_NAME`, `GIT_USER_EMAIL` | из шага 12                                            |
