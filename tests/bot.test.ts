@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import type { Update } from 'grammy/types'
+import type { MessageOrigin, Update } from 'grammy/types'
 
 import { Deployer } from '../src/deploy.ts'
 import { Home } from '../src/home.ts'
@@ -205,7 +205,8 @@ function cleanupCommand(threadId?: number): Update {
   return update
 }
 
-test('/cleanup reaches the assistant rephrased, and is refused in a project thread', async () => {
+/** A gateway whose bot hands inbound texts to a recorder instead of starting sessions. */
+async function receivingBot() {
   const config = testConfig()
   const store = new Store(':memory:')
   const home = new Home(config)
@@ -236,6 +237,11 @@ test('/cleanup reaches the assistant rephrased, and is refused in a project thre
   } as typeof bot.botInfo
   bot.api.config.use(() => Promise.resolve({ ok: true, result: true } as never))
   attachHandlers(bot, config, sessions, { projects, deployer })
+  return { bot, store, transport, received }
+}
+
+test('/cleanup reaches the assistant rephrased, and is refused in a project thread', async () => {
+  const { bot, store, transport, received } = await receivingBot()
   store.createSession({
     kind: 'executor',
     project: 'blog',
@@ -253,6 +259,56 @@ test('/cleanup reaches the assistant rephrased, and is refused in a project thre
   await bot.handleUpdate(cleanupCommand(9))
   assert.equal(received.length, 1)
   assert.equal(transport.sent.at(-1)?.markdown, t('cleanup.notAssistant'))
+})
+
+/** The primary account forwards a message that has the given origin. */
+function forwarded(origin: MessageOrigin): Update {
+  const update = message(
+    PRIMARY_ID,
+    { id: PRIMARY_ID, type: 'private' },
+    'the forwarded text',
+  )
+  if (update.message) update.message.forward_origin = origin
+  return update
+}
+
+test('a forwarded message names its author, except when the owner wrote it', async () => {
+  const { bot, received } = await receivingBot()
+  const date = 1_796_700_000
+  const origins: MessageOrigin[] = [
+    {
+      type: 'user',
+      date,
+      sender_user: {
+        id: 999,
+        is_bot: false,
+        first_name: 'Alice',
+        last_name: 'Liddell',
+      },
+    },
+    // Another account of the owner.
+    {
+      type: 'user',
+      date,
+      sender_user: { id: SECOND_ID, is_bot: false, first_name: 'Eve' },
+    },
+    // The sending account itself, with the link to it hidden in its privacy settings.
+    { type: 'hidden_user', date, sender_user_name: 'Eve' },
+    { type: 'hidden_user', date, sender_user_name: 'Bob' },
+  ]
+  for (const origin of origins) {
+    // oxlint-disable-next-line no-await-in-loop -- the updates arrive one after another
+    await bot.handleUpdate(forwarded(origin))
+  }
+  assert.deepEqual(
+    received.map(text => text.split('\n')[0]),
+    [
+      '[Forwarded message, author: Alice Liddell]',
+      '[Forwarded message, author: the owner]',
+      '[Forwarded message, author: the owner]',
+      '[Forwarded message, author: Bob]',
+    ],
+  )
 })
 
 /** A gateway with a bot whose Telegram calls are swallowed, for the `/deploy` tests. */

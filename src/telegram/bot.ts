@@ -137,16 +137,32 @@ async function saveAttachment(
   }
 }
 
-function forwardedFrom(message: Message): string | undefined {
+const fullName = (user: { first_name: string; last_name?: string }): string =>
+  [user.first_name, user.last_name].filter(Boolean).join(' ')
+
+/** How the model is told that a forwarded message was written by the owner. */
+const OWN_MESSAGE = 'the owner'
+
+/**
+ * The author of a forwarded message. A message the owner wrote comes back without the name of
+ * the account: what Telegram knows about the owner's accounts stays in the gateway.
+ */
+function forwardedFrom(
+  message: Message,
+  ownAccounts: readonly number[],
+): string | undefined {
   const origin = message.forward_origin
   if (!origin) return undefined
   switch (origin.type) {
     case 'user':
-      return [origin.sender_user.first_name, origin.sender_user.last_name]
-        .filter(Boolean)
-        .join(' ')
+      return ownAccounts.includes(origin.sender_user.id)
+        ? OWN_MESSAGE
+        : fullName(origin.sender_user)
     case 'hidden_user':
-      return origin.sender_user_name
+      // An account that hides the link to itself is told apart by its name alone.
+      return message.from && origin.sender_user_name === fullName(message.from)
+        ? OWN_MESSAGE
+        : origin.sender_user_name
     case 'chat':
       return 'title' in origin.sender_chat ? origin.sender_chat.title : 'a chat'
     case 'channel':
@@ -166,7 +182,7 @@ async function toInbound(
   message: Message,
 ): Promise<InboundMessage | undefined> {
   const parts: string[] = []
-  const origin = forwardedFrom(message)
+  const origin = forwardedFrom(message, config.telegram.allowedUserIds)
   if (message.forward_origin) {
     parts.push(
       origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
