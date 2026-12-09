@@ -52,6 +52,28 @@ function runAsExecutor(
   })
 }
 
+/**
+ * Whether the executor user has the access `mode` to `path`. The kernel answers through
+ * access(2) instead of `test`: the `test` of uutils coreutils, which newer Ubuntu releases
+ * ship, ignores supplementary groups, and the executor reaches the workspace through one.
+ */
+function executorMay(
+  config: Config,
+  user: string,
+  path: string,
+  mode: 'R_OK' | 'W_OK',
+): Promise<boolean> {
+  return runAsExecutor(config, user, [
+    process.execPath,
+    '-e',
+    `fs.accessSync(process.argv[1], fs.constants.${mode})`,
+    path,
+  ]).then(
+    () => true,
+    () => false,
+  )
+}
+
 function checks(config: Config): Check[] {
   const list: Check[] = [
     {
@@ -157,15 +179,7 @@ function checks(config: Config): Check[] {
         required: true,
         run: async () => {
           const secret = join(config.rootDir, '.env')
-          const readable = await runAsExecutor(config, executor, [
-            '/usr/bin/test',
-            '-r',
-            secret,
-          ]).then(
-            () => true,
-            () => false,
-          )
-          if (readable)
+          if (await executorMay(config, executor, secret, 'R_OK'))
             throw new Error(
               `${secret} is readable by user ${executor}: fix its mode (chmod 600)`,
             )
@@ -176,12 +190,10 @@ function checks(config: Config): Check[] {
         name: 'Executor can write to the workspace',
         required: true,
         run: async () => {
-          await runAsExecutor(config, executor, [
-            '/usr/bin/test',
-            '-w',
-            config.paths.workspace,
-          ])
-          return config.paths.workspace
+          const { workspace } = config.paths
+          if (!(await executorMay(config, executor, workspace, 'W_OK')))
+            throw new Error(`user ${executor} cannot write to ${workspace}`)
+          return workspace
         },
       },
     )
