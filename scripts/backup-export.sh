@@ -19,6 +19,13 @@ install -d -m 0700 "$out"
 # Secrets and instance settings.
 install -m 0600 "$ROOT/.env" "$out/env"
 
+# The MusicKit key of Apple Music: Apple gives the file once.
+music_key="$(env_value APPLE_MUSIC_KEY_FILE)"
+if [[ -n "$music_key" ]]; then
+  [[ "$music_key" = /* ]] || music_key="$ROOT/$music_key"
+  if [[ -f "$music_key" ]]; then install -m 0600 "$music_key" "$out/musickit.p8"; fi
+fi
+
 # The state database, copied through SQLite so that the copy is consistent while the gateway runs.
 if [[ -f "$data/state/assistant.db" ]]; then
   rm -f "$out/assistant.db"
