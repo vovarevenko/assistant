@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { parseEnv } from 'node:util'
 
-import { ENV_KEYS, parseConfig, ROOT_DIR } from '../src/config.ts'
-import { BASE_ENV } from './helpers.ts'
+import { ENV_KEYS, parseConfig, REALM_KEYS, ROOT_DIR } from '../src/config.ts'
+import { BASE_ENV, OTHER_REALM_ID, testConfigs } from './helpers.ts'
 
 const example = readFileSync(join(ROOT_DIR, '.env.example'), 'utf8')
 /** Variables named in the example, including the ones that are commented out. */
@@ -41,4 +41,19 @@ test('the example becomes a valid configuration once the required values are fil
     undefined,
     'optional tools stay off until their credentials are filled in',
   )
+})
+
+test('the realm example has every realm field and only needs its account ids', () => {
+  const env = parseEnv(
+    readFileSync(join(ROOT_DIR, 'templates', 'realm.env.example'), 'utf8'),
+  )
+  assert.deepEqual(
+    { ...env },
+    Object.fromEntries(REALM_KEYS.map(name => [name, ''])),
+  )
+
+  const [, realm] = testConfigs([
+    { ...env, TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID) },
+  ])
+  assert.equal(realm?.telegram.primaryUserId, OTHER_REALM_ID)
 })
