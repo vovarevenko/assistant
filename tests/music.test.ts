@@ -101,13 +101,6 @@ test('a developer token is an ES256 token of the team that the public key verifi
   assert.ok(verifies(jwt, publicKey))
   assert.ok(!verifies(jwt, ecKey().publicKey), 'another key does not verify')
 
-  const page = decode(
-    signDeveloperToken(
-      { teamId: TEAM_ID, keyId: KEY_ID, privateKey },
-      { issuedAt: 1, seconds: 60, origins: [BASE_URL] },
-    ),
-  )
-  assert.deepEqual(page.payload.origin, [BASE_URL])
   assert.throws(() =>
     signDeveloperToken(
       { teamId: TEAM_ID, keyId: KEY_ID, privateKey },
@@ -135,10 +128,13 @@ test('the gateway keeps its developer token for hours and signs a new one before
   now += 1000 * (lifetime - 30 * 60)
   assert.notEqual(tokens.api(), first, 'a token near its end is replaced')
 
-  const page = decode(tokens.page(BASE_URL))
-  assert.deepEqual(page.payload.origin, [BASE_URL])
+  const page = decode(tokens.page())
+  assert.ok(verifies(page, publicKey))
+  // The sign-in window of Apple works from its own address: a token bound to the gateway's
+  // origin fails there with "Unauthorized".
+  assert.equal(page.payload.origin, undefined)
   assert.equal(
-    Number(page.payload.exp) - Number(page.payload.iat),
+    Number(page.payload.exp) - Math.floor(now / 1000),
     PAGE_TOKEN_SECONDS,
   )
 })
@@ -401,11 +397,9 @@ test('the sign-in page binds the token to the realm of its link once Apple accep
   assert.equal(page.headers['Cache-Control'], 'no-store')
   const developer = /"developerToken":"([^"]+)"/.exec(page.body)?.[1]
   assert.ok(developer)
-  assert.deepEqual(
-    decode(developer).payload.origin,
-    [BASE_URL],
-    'the token in the page works only from the gateway',
-  )
+  const { payload } = decode(developer)
+  assert.equal(payload.origin, undefined, 'no origin: Apple signs in elsewhere')
+  assert.equal(payload.iss, TEAM_ID)
   assert.ok(page.body.includes('js-cdn.music.apple.com/musickit/v3'))
 
   const refused = await post('bad-token')

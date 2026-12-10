@@ -93,7 +93,7 @@ export function connectPage(
     )
   let developerToken: string
   try {
-    developerToken = music.developer.page(new URL(music.baseUrl).origin)
+    developerToken = music.developer.page()
   } catch (error) {
     log.error('cannot sign a developer token for the sign-in page', { error })
     return html(500, pageHtml(title, `<p>${escape(t('music.page.setup'))}</p>`))

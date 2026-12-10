@@ -22,8 +22,10 @@ const API_TOKEN_SECONDS = 12 * 3600
 /** A cached token is replaced while it still has this much time left. */
 const RENEW_MARGIN_SECONDS = 3600
 /**
- * The token the sign-in page gives MusicKit JS in the owner's browser: the page is public, so
- * the token works for an hour and only from the address of the gateway.
+ * The token the sign-in page gives MusicKit JS in the owner's browser lives for an hour: the page
+ * opens for anyone with a valid one-time link. It names no origin: MusicKit JS hands it to the
+ * sign-in window of Apple, which works from Apple's own address, and a token bound to the address
+ * of the gateway fails there with "Unauthorized".
  */
 export const PAGE_TOKEN_SECONDS = 3600
 
@@ -48,11 +50,9 @@ export interface TokenOptions {
   issuedAt: number
   /** How long the token is valid, in seconds, at most `MAX_TOKEN_SECONDS`. */
   seconds: number
-  /** Origins of web pages the token works from; without them it works from anywhere. */
-  origins?: string[]
 }
 
-/** Signs a developer token: `{alg: ES256, kid}` and `{iss, iat, exp[, origin]}`. */
+/** Signs a developer token: `{alg: ES256, kid}` and `{iss, iat, exp}`. */
 export function signDeveloperToken(
   key: { teamId: string; keyId: string; privateKey: KeyObject },
   options: TokenOptions,
@@ -67,7 +67,6 @@ export function signDeveloperToken(
     iat: options.issuedAt,
     exp: options.issuedAt + options.seconds,
   }
-  if (options.origins) payload.origin = options.origins
   const input = `${encode(header)}.${encode(payload)}`
   // A JSON web token carries the bare pair of numbers of the signature, not its DER form.
   const signature = sign('sha256', Buffer.from(input), {
@@ -129,13 +128,9 @@ export class DeveloperTokens {
     return token
   }
 
-  /** A short token for the sign-in page, valid only on pages of `origin`. */
-  page(origin: string): string {
-    return this.sign({
-      issuedAt: this.seconds(),
-      seconds: PAGE_TOKEN_SECONDS,
-      origins: [origin],
-    })
+  /** A short token for the sign-in page. */
+  page(): string {
+    return this.sign({ issuedAt: this.seconds(), seconds: PAGE_TOKEN_SECONDS })
   }
 
   /** Forgets the token and the key after Apple refused them: the file may have been replaced. */
