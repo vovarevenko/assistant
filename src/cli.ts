@@ -21,6 +21,9 @@ import { realWithin } from './files.ts'
 import { gitEnvironment } from './home.ts'
 import { LinearApi } from './linear/api.ts'
 import { LinearAuth } from './linear/auth.ts'
+import { MusicAccounts } from './music/accounts.ts'
+import { API_ORIGIN } from './music/api.ts'
+import { DeveloperTokens } from './music/developer.ts'
 import { folderPath, Projects } from './projects.ts'
 import { readSessions, Store } from './store.ts'
 import { selectLanguage } from './texts.ts'
@@ -393,6 +396,37 @@ function checks(config: Config, configs: Config[]): Check[] {
               `tasks cannot be delegated to agent "${viewer.name}" (scope app:assignable is missing)`,
             )
           return `agent "${viewer.name}", delegation is available`
+        } finally {
+          store.close()
+        }
+      },
+    })
+  }
+  const musicKey = config.appleMusic
+  if (musicKey) {
+    list.push({
+      name: 'Apple Music: MusicKit key',
+      required: false,
+      run: async () => {
+        const developer = new DeveloperTokens(musicKey)
+        const response = await fetch(`${API_ORIGIN}/v1/storefronts/us`, {
+          headers: { Authorization: `Bearer ${developer.api()}` },
+          signal: AbortSignal.timeout(15_000),
+        })
+        if (!response.ok)
+          throw new Error(
+            `Apple Music answered ${String(response.status)} to the developer token: check APPLE_MUSIC_TEAM_ID, APPLE_MUSIC_KEY_ID and that MusicKit is on for the key`,
+          )
+        const store = new Store(join(config.paths.state, 'assistant.db'))
+        try {
+          const accounts = new MusicAccounts(store)
+          const connected = configs
+            .filter(own => accounts.get(own.realm) !== undefined)
+            .map(own => own.realm)
+          const page = config.http.baseUrl.startsWith('https://')
+            ? ''
+            : `; without PUBLIC_URL the sign-in page opens only at ${config.http.baseUrl} on this machine`
+          return `the key is accepted; libraries connected in realms: ${connected.join(', ') || 'none'}${page}`
         } finally {
           store.close()
         }
