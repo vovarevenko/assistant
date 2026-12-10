@@ -38,6 +38,7 @@ const EnvSchema = z.object({
 
   ASSISTANT_MODEL: z.string().default('opus'),
   ASSISTANT_EFFORT: z.enum(EFFORTS).default('medium'),
+  MODEL_USAGE_PROMPT: z.string().optional(),
   ADVISOR_MODEL: z.string().default('fable'),
   ADVISOR_EFFORT: z.enum(EFFORTS).default('high'),
   EXECUTOR_MODEL: z.string().default('sonnet'),
@@ -97,6 +98,7 @@ export const MAIN_REALM = 'main'
 export const REALM_KEYS: readonly string[] = [
   'TELEGRAM_ALLOWED_USER_IDS',
   'OWNER_TIMEZONE',
+  'MODEL_USAGE_PROMPT',
   'HOME_REPO',
   'GITHUB_TOKEN',
   'GIT_USER_NAME',
@@ -123,8 +125,8 @@ const MAIN_ONLY = new Set([
 ])
 
 /**
- * The configuration of one realm. Every realm has its own: the settings of the instance are
- * the same in all of them, the accounts, the tools and the folders differ.
+ * The configuration of one realm, including the shared instance settings and the realm's own
+ * accounts, tools, folders and model usage prompt.
  */
 export interface Config {
   rootDir: string
@@ -136,6 +138,7 @@ export interface Config {
     language: string
     model: string
     effort: Effort
+    modelUsagePrompt?: string
   }
   owner: { timezone: string }
   telegram: { token: string; allowedUserIds: number[]; primaryUserId: number }
@@ -333,6 +336,7 @@ export function parseConfig(
       language: e.ASSISTANT_LANGUAGE,
       model: e.ASSISTANT_MODEL,
       effort: e.ASSISTANT_EFFORT,
+      modelUsagePrompt: e.MODEL_USAGE_PROMPT,
     },
     owner: { timezone: e.OWNER_TIMEZONE },
     telegram: {

@@ -126,6 +126,8 @@ export function assistantPrompt(
       : 'a thread in Telegram'
   const isFirstMessage =
     session.claude_session_id === null && session.chat_id !== null
+  const modelUsagePrompt =
+    config.assistant.modelUsagePrompt ?? template(config, 'model-usage', {})
 
   const facts = lines([
     `- Now: ${formatZoned(now, timezone)}, ${weekday} (${timezone}).`,
@@ -143,7 +145,10 @@ export function assistantPrompt(
   ])
 
   return [
-    template(config, 'assistant', commonValues(config)),
+    template(config, 'assistant', {
+      ...commonValues(config),
+      model_usage_prompt: modelUsagePrompt,
+    }),
     '---',
     `# Current context\n\n${facts}`,
     section('Memory', input.home.memory),

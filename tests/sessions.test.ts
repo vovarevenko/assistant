@@ -738,10 +738,19 @@ async function setupOne() {
   return { main, store, sessions }
 }
 
+const MAIN_MODEL_USAGE_PROMPT = 'Prefer Sonnet for routine changes.'
+const OTHER_MODEL_USAGE_PROMPT = 'Prefer Haiku for routine changes.'
+
 async function setupRealms(store: Store = new Store(':memory:')) {
-  const [mainConfig, otherConfig] = testConfigs([
-    { TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID) },
-  ])
+  const [mainConfig, otherConfig] = testConfigs(
+    [
+      {
+        TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID),
+        MODEL_USAGE_PROMPT: OTHER_MODEL_USAGE_PROMPT,
+      },
+    ],
+    { MODEL_USAGE_PROMPT: MAIN_MODEL_USAGE_PROMPT },
+  )
   assert.ok(otherConfig)
   const main = createRealm(mainConfig, {
     connectors: [{ name: 'mail', summary: 'The mailbox of the main realm.' }],
@@ -777,7 +786,7 @@ test('a message opens a session in the realm of its account', async () => {
   )
 })
 
-test('the prompt of a session holds the memory, projects, sessions and tools of its realm alone', async () => {
+test('the prompt of a session holds the context and model instructions of its realm alone', async () => {
   const { sessions, store, main, other } = await setupRealms()
   writeFileSync(join(main.home.dir, 'memory', 'facts.md'), 'Main memory.\n')
   writeFileSync(join(other.home.dir, 'memory', 'facts.md'), 'Other memory.\n')
@@ -800,6 +809,7 @@ test('the prompt of a session holds the memory, projects, sessions and tools of 
   open(other, OTHER_REALM_ID, 'Other neighbour')
 
   const ofMain = [
+    MAIN_MODEL_USAGE_PROMPT,
     'Main memory.',
     'Main journal entry',
     'main-site',
@@ -808,6 +818,7 @@ test('the prompt of a session holds the memory, projects, sessions and tools of 
     main.config.paths.workspace,
   ]
   const ofOther = [
+    OTHER_MODEL_USAGE_PROMPT,
     'Other memory.',
     'Other journal entry',
     'other-site',

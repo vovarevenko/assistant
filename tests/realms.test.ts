@@ -43,6 +43,7 @@ const temps = (config: Config): string[] =>
 /** The main realm with every tool and setting that a realm must not take over. */
 const FULL_ENV = {
   ...BASE_ENV,
+  MODEL_USAGE_PROMPT: 'Model instructions of the main realm.',
   HOME_REPO: 'git@example.com:main/home.git',
   GITHUB_TOKEN: 'main-github-token',
   GIT_USER_NAME: 'Main Author',
@@ -81,6 +82,7 @@ test('a realm has its own accounts, tools and folders and the settings of the in
   assert.equal(realm.telegram.primaryUserId, OTHER_REALM_ID)
 
   // What the file does not name, the realm does not have.
+  assert.equal(realm.assistant.modelUsagePrompt, undefined)
   assert.equal(realm.home.repo, undefined)
   assert.equal(realm.connectors.githubToken, undefined)
   assert.equal(realm.connectors.icloud, undefined)
@@ -117,6 +119,7 @@ test('a realm has its own accounts, tools and folders and the settings of the in
     },
   )
   assert.deepEqual(main.telegram.allowedUserIds, [PRIMARY_ID, SECOND_ID])
+  assert.equal(main.assistant.modelUsagePrompt, FULL_ENV.MODEL_USAGE_PROMPT)
   assert.equal(main.connectors.githubToken, 'main-github-token')
 })
 
