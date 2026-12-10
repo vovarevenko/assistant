@@ -141,7 +141,9 @@ button.addEventListener('click', async () => {
     if (!response.ok) throw new Error(result.error)
     status.textContent = data.texts.done
   } catch (error) {
-    status.textContent = data.texts.failed + ' ' + (error && error.message ? error.message : error)
+    console.error(error)
+    const code = error && error.errorCode ? ' (' + error.errorCode + ')' : ''
+    status.textContent = data.texts.failed + ' ' + (error && error.message ? error.message : error) + code
     button.disabled = false
   }
 })
