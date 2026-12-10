@@ -3,6 +3,8 @@ import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk'
 import type { Config } from './config.ts'
 import { inboxRoot } from './files.ts'
 import { mailServer } from './mail.ts'
+import type { AppleMusic } from './music/api.ts'
+import { musicServer } from './music/server.ts'
 
 /**
  * A connector is a shared tool that switches on when its credentials are present in `.env`.
@@ -18,8 +20,17 @@ export interface Connector {
   env?: Record<string, string>
 }
 
+/** Services the gateway runs once for every realm, which a connector of a realm works through. */
+export interface ConnectorServices {
+  /** Present when `.env` names the MusicKit key: every realm connects its own library. */
+  music?: AppleMusic
+}
+
 /** Connectors enabled by the current configuration. */
-export function enabledConnectors(config: Config): Connector[] {
+export function enabledConnectors(
+  config: Config,
+  services: ConnectorServices = {},
+): Connector[] {
   const connectors: Connector[] = []
   const { githubToken, icloud, cloudflareToken } = config.connectors
 
@@ -75,6 +86,15 @@ export function enabledConnectors(config: Config): Connector[] {
         url: 'https://mcp.cloudflare.com/mcp',
         headers: { Authorization: `Bearer ${cloudflareToken}` },
       },
+    })
+  }
+  const { music } = services
+  if (music) {
+    connectors.push({
+      name: 'music',
+      summary:
+        "Apple Music of the owner: tools `mcp__music__*` — catalog search, the library (songs, albums, artists, playlists, a playlist's tracks), recently played, heavy rotation, recommendations, creating a playlist and adding songs to one; no playback. The library is connected per realm: when a tool says it is not connected or its sign-in has run out (about six months), call `connect` and give the owner the one-time link, to be opened in a browser. `create_playlist` and `add_to_playlist` change the owner's library and run only after the owner confirms the call, and the API cannot undo them: gather the whole track list first and make one call.",
+      server: () => musicServer(music, config.realm),
     })
   }
   return connectors

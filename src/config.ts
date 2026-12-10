@@ -83,6 +83,10 @@ const EnvSchema = z.object({
   ICLOUD_APP_PASSWORD: z.string().optional(),
   ICLOUD_MAIL_USERNAME: z.string().optional(),
   CLOUDFLARE_API_TOKEN: z.string().optional(),
+
+  APPLE_MUSIC_TEAM_ID: z.string().optional(),
+  APPLE_MUSIC_KEY_ID: z.string().optional(),
+  APPLE_MUSIC_KEY_FILE: z.string().optional(),
 })
 
 /** Every environment variable the gateway understands. */
@@ -212,6 +216,11 @@ export interface Config {
     }
     cloudflareToken?: string
   }
+  /**
+   * The MusicKit key of the instance, set in `.env` only. The gateway signs developer tokens
+   * with it for every realm; the key file is one of the secrets no agent reads.
+   */
+  appleMusic?: { teamId: string; keyId: string; keyFile: string }
 }
 
 export class ConfigError extends Error {}
@@ -223,6 +232,10 @@ const REQUIRED = [
   'TELEGRAM_ALLOWED_USER_IDS',
   'CLAUDE_CODE_OAUTH_TOKEN',
 ]
+
+/** The key files a configuration names: secrets of the gateway, like `.env` itself. */
+const keyFiles = (key: Config['appleMusic']): string[] =>
+  key ? [key.keyFile] : []
 
 const list = (value: string): string[] =>
   value
@@ -297,6 +310,16 @@ export function parseConfig(
   if (Boolean(e.ICLOUD_USERNAME) !== Boolean(e.ICLOUD_APP_PASSWORD)) {
     problems.push('ICLOUD_USERNAME and ICLOUD_APP_PASSWORD are set together')
   }
+  const appleMusic = [
+    e.APPLE_MUSIC_TEAM_ID,
+    e.APPLE_MUSIC_KEY_ID,
+    e.APPLE_MUSIC_KEY_FILE,
+  ]
+  if (appleMusic.some(Boolean) && !appleMusic.every(Boolean)) {
+    problems.push(
+      'APPLE_MUSIC_TEAM_ID, APPLE_MUSIC_KEY_ID and APPLE_MUSIC_KEY_FILE are set together',
+    )
+  }
   if (problems.length > 0) {
     throw new ConfigError(`Invalid ${source}:\n  ${problems.join('\n  ')}`)
   }
@@ -305,6 +328,14 @@ export function parseConfig(
   const abs = (path: string) => resolve(rootDir, path)
   const data = abs(e.DATA_DIR)
   const state = resolve(data, 'state')
+  const musicKey =
+    e.APPLE_MUSIC_TEAM_ID && e.APPLE_MUSIC_KEY_ID && e.APPLE_MUSIC_KEY_FILE
+      ? {
+          teamId: e.APPLE_MUSIC_TEAM_ID,
+          keyId: e.APPLE_MUSIC_KEY_ID,
+          keyFile: abs(e.APPLE_MUSIC_KEY_FILE),
+        }
+      : undefined
   const workspace = e.WORKSPACE_DIR
     ? abs(e.WORKSPACE_DIR)
     : resolve(data, 'workspace')
@@ -364,7 +395,7 @@ export function parseConfig(
       executorConfig: e.EXECUTOR_CONFIG_DIR
         ? abs(e.EXECUTOR_CONFIG_DIR)
         : resolve(data, 'claude-executor'),
-      secrets: [join(rootDir, '.env'), state],
+      secrets: [join(rootDir, '.env'), state, ...keyFiles(musicKey)],
       foreign: [],
       code: [],
     },
@@ -416,6 +447,7 @@ export function parseConfig(
           : undefined,
       cloudflareToken: e.CLOUDFLARE_API_TOKEN,
     },
+    appleMusic: musicKey,
   }
 }
 
@@ -582,7 +614,7 @@ export function parseConfigs(
     )
   }
   const main = parseConfig(env, rootDir)
-  main.paths.secrets = [envFile, main.paths.state]
+  main.paths.secrets = [envFile, main.paths.state, ...keyFiles(main.appleMusic)]
 
   const { data } = main.paths
   const realmsDir = presentIn(env).REALMS_DIR
@@ -642,7 +674,12 @@ export function parseConfigs(
     }
   }
 
-  const secrets = [envFile, ...files.map(file => file.path), main.paths.state]
+  const secrets = [
+    envFile,
+    ...files.map(file => file.path),
+    main.paths.state,
+    ...keyFiles(main.appleMusic),
+  ]
   if (realms.length > 0)
     for (const config of all) config.paths.temp = tempOf(config.realm)
   for (const config of realms) checkApart(config)

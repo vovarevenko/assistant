@@ -9,6 +9,13 @@ import {
 import type { Config } from './config.ts'
 import type { LinearAuth } from './linear/auth.ts'
 import { logger } from './log.ts'
+import type { AppleMusic } from './music/api.ts'
+import {
+  completeConnect,
+  CONNECT_PATH,
+  connectPage,
+  type WebResponse,
+} from './music/page.ts'
 import type { AgentSessionEvent, TaskRunner } from './runner.ts'
 import { t } from './texts.ts'
 
@@ -68,11 +75,21 @@ export interface HttpDeps {
   runner?: TaskRunner
   /** Called once the Linear application has been installed through the browser. */
   onLinearInstalled?: () => void
+  /** Apple Music of the instance: its sign-in page lives here. */
+  music?: AppleMusic
+  /** Called once the owner of `realm` has connected Apple Music through the browser. */
+  onMusicConnected?: (realm: string) => void
+}
+
+function reply(response: ServerResponse, web: WebResponse): void {
+  response.writeHead(web.status, web.headers)
+  response.end(web.body)
 }
 
 /**
- * The gateway's only inbound surface: Linear webhooks, the Linear installation redirect and
- * a health check. It listens on localhost; the public address is a tunnel in front of it.
+ * The gateway's only inbound surface: Linear webhooks, the Linear installation redirect, the
+ * sign-in page of Apple Music and a health check. It listens on localhost; the public address
+ * is a tunnel in front of it.
  */
 export function startHttp(deps: HttpDeps): Server {
   const { config, auth, runner } = deps
@@ -168,6 +185,29 @@ export function startHttp(deps: HttpDeps): Server {
       deps.onLinearInstalled?.()
       send(response, 200, t('linear.installed'))
       return
+    }
+    const { music } = deps
+    if (music && url.pathname === CONNECT_PATH) {
+      if (request.method === 'GET') {
+        reply(
+          response,
+          connectPage(
+            music,
+            url.searchParams.get('code'),
+            config.assistant.name,
+          ),
+        )
+        return
+      }
+      if (request.method === 'POST') {
+        reply(
+          response,
+          await completeConnect(music, await readBody(request), realm => {
+            deps.onMusicConnected?.(realm)
+          }),
+        )
+        return
+      }
     }
     send(response, 404, 'not found')
   }

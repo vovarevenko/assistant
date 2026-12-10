@@ -1277,15 +1277,18 @@ export class Sessions {
 
   /**
    * A message from the gateway itself, in the background thread of the account that
-   * administers the instance: the primary account of the main realm.
+   * administers the instance: the primary account of the main realm. `chatId` sends it to the
+   * primary account of another realm instead, about a matter of that realm.
    */
   async notify(
     markdown: string,
-    options: { silent?: boolean } = {},
+    options: { silent?: boolean; chatId?: number } = {},
   ): Promise<void> {
     try {
       await this.transport.send(
-        await this.backgroundTarget(this.config.telegram.primaryUserId),
+        await this.backgroundTarget(
+          options.chatId ?? this.config.telegram.primaryUserId,
+        ),
         markdown,
         { silent: options.silent },
       )

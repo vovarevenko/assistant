@@ -28,6 +28,17 @@ const CONFIRM_GATEWAY_TOOLS = new Set(['project_deploy'])
  */
 const READING_TOOLS: Record<string, ReadonlySet<string>> = {
   mail: new Set(['folders', 'search', 'senders', 'read']),
+  // Creating a playlist and adding to one change the owner's library, and the API of Apple
+  // Music has no way to delete a playlist or a track from it.
+  music: new Set([
+    'status',
+    'connect',
+    'search',
+    'library',
+    'playlist_tracks',
+    'recent',
+    'recommendations',
+  ]),
 }
 
 /** Words in a connector tool name that mark an outward or irreversible action. */

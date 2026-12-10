@@ -9,6 +9,9 @@ import { Limits } from './limits.ts'
 import { LinearApi } from './linear/api.ts'
 import { LinearAuth } from './linear/auth.ts'
 import { logger } from './log.ts'
+import { MusicAccounts } from './music/accounts.ts'
+import { AppleMusic } from './music/api.ts'
+import { DeveloperTokens } from './music/developer.ts'
 import { Realms } from './realms.ts'
 import { TaskRunner } from './runner.ts'
 import { startScheduler } from './scheduler.ts'
@@ -100,13 +103,26 @@ function keepAbsolutePath(): void {
 
 async function main(): Promise<void> {
   keepAbsolutePath()
-  const realms = Realms.from(loadConfigs())
-  // The settings of the instance are those of the main realm.
-  const { config, projects } = realms.main
+  const configs = loadConfigs()
+  // The settings of the instance are those of the main realm, which comes first.
+  const [config] = configs
   selectLanguage(config.rootDir, config.assistant.language)
   // Files in the workspace are shared with the executor user through the group.
   process.umask(0o002)
   mkdirSync(config.paths.state, { recursive: true, mode: 0o700 })
+  const store = new Store(join(config.paths.state, 'assistant.db'))
+  store.recoverFromRestart()
+
+  // The MusicKit key of the main realm serves every realm; each connects its own library.
+  const music = config.appleMusic
+    ? new AppleMusic({
+        developer: new DeveloperTokens(config.appleMusic),
+        accounts: new MusicAccounts(store),
+        baseUrl: config.http.baseUrl,
+      })
+    : undefined
+  const realms = Realms.from(configs, { music })
+  const { projects } = realms.main
   for (const { config: own } of realms.all) {
     for (const dir of [
       own.paths.workspace,
@@ -120,8 +136,6 @@ async function main(): Promise<void> {
     realms.all.map(realm => realm.config),
   )
 
-  const store = new Store(join(config.paths.state, 'assistant.db'))
-  store.recoverFromRestart()
   await Promise.all(realms.all.map(realm => realm.home.ensure()))
   const limits = new Limits(store)
 
@@ -183,6 +197,12 @@ async function main(): Promise<void> {
         .catch((error: unknown) => {
           log.error('linear viewer check failed', { error })
         })
+    },
+    music,
+    onMusicConnected: realm => {
+      const chatId = realms.get(realm)?.config.telegram.primaryUserId
+      if (chatId !== undefined)
+        void sessions.notify(t('music.connected'), { chatId })
     },
   })
   const homes = realms.all.map(realm => realm.home)

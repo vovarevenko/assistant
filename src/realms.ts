@@ -1,5 +1,9 @@
 import { type Config, MAIN_REALM } from './config.ts'
-import { type Connector, enabledConnectors } from './connectors.ts'
+import {
+  type Connector,
+  type ConnectorServices,
+  enabledConnectors,
+} from './connectors.ts'
 import { Deployer } from './deploy.ts'
 import { Home } from './home.ts'
 import { Projects } from './projects.ts'
@@ -23,13 +27,14 @@ export interface Realm {
 export function createRealm(
   config: Config,
   parts: Partial<Omit<Realm, 'key' | 'config'>> = {},
+  services: ConnectorServices = {},
 ): Realm {
   return {
     key: config.realm,
     config,
     home: parts.home ?? new Home(config),
     projects: parts.projects ?? new Projects(config),
-    connectors: parts.connectors ?? enabledConnectors(config),
+    connectors: parts.connectors ?? enabledConnectors(config, services),
     deployer: parts.deployer ?? new Deployer(config),
   }
 }
@@ -54,8 +59,8 @@ export class Realms {
     }
   }
 
-  static from(configs: Config[]): Realms {
-    return new Realms(configs.map(config => createRealm(config)))
+  static from(configs: Config[], services: ConnectorServices = {}): Realms {
+    return new Realms(configs.map(config => createRealm(config, {}, services)))
   }
 
   get(key: string): Realm | undefined {
