@@ -21,6 +21,7 @@ import { realWithin } from './files.ts'
 import { gitEnvironment } from './home.ts'
 import { LinearApi } from './linear/api.ts'
 import { LinearAuth } from './linear/auth.ts'
+import { linearUrl } from './linear/paths.ts'
 import { MusicAccounts } from './music/accounts.ts'
 import { API_ORIGIN } from './music/api.ts'
 import { DeveloperTokens } from './music/developer.ts'
@@ -32,8 +33,9 @@ const exec = promisify(execFile)
 
 /**
  * Command-line helpers for the person who installs the assistant:
- *   node src/cli.ts doctor       check that everything the gateway needs is in place
- *   node src/cli.ts linear-url   print the link that installs the Linear application
+ *   node src/cli.ts doctor              check that everything the gateway needs is in place
+ *   node src/cli.ts linear-url [realm]  print the link that installs the Linear application of
+ *                                       a realm: the main one, or the number of its realm file
  */
 
 interface Check {
@@ -378,24 +380,32 @@ function checks(config: Config, configs: Config[]): Check[] {
       },
     })
   }
-  if (config.linear) {
+  // Every realm whose file configures Linear has an application of its own.
+  for (const own of configs) {
+    if (!own.linear) continue
+    const isMain = own.realm === MAIN_REALM
     list.push({
-      name: 'Linear: agent application',
+      name: isMain
+        ? 'Linear: agent application'
+        : `Linear of realm ${own.realm}: agent application`,
       required: false,
       run: async () => {
         const store = new Store(join(config.paths.state, 'assistant.db'))
         try {
-          const auth = new LinearAuth(config, store)
+          const auth = new LinearAuth(own, store)
           if (!auth.installed)
             throw new Error(
-              'the application is not installed: run `node src/cli.ts linear-url` and open the link',
+              `the application is not installed: run \`node src/cli.ts linear-url${isMain ? '' : ` ${own.realm}`}\` and open the link`,
             )
           const viewer = await new LinearApi(auth).viewer()
           if (!viewer.isAssignable)
             throw new Error(
               `tasks cannot be delegated to agent "${viewer.name}" (scope app:assignable is missing)`,
             )
-          return `agent "${viewer.name}", delegation is available`
+          const webhook = own.linear?.webhookSecret
+            ? `webhook ${linearUrl(own, 'webhook')}`
+            : 'no LINEAR_WEBHOOK_SECRET, tasks come with the sync only'
+          return `agent "${viewer.name}", delegation is available; ${webhook}`
         } finally {
           store.close()
         }
@@ -457,9 +467,9 @@ async function doctor(config: Config, configs: Config[]): Promise<number> {
 }
 
 async function main(): Promise<number> {
-  const [command] = process.argv.slice(2)
+  const [command, realm = MAIN_REALM] = process.argv.slice(2)
   if (command !== 'doctor' && command !== 'linear-url') {
-    console.log('Usage: node src/cli.ts <doctor | linear-url>')
+    console.log('Usage: node src/cli.ts <doctor | linear-url [realm]>')
     return 2
   }
   const configs = loadConfigs()
@@ -470,12 +480,17 @@ async function main(): Promise<number> {
     case 'doctor':
       return doctor(config, configs)
     case 'linear-url': {
-      if (!config.linear)
+      const own = configs.find(candidate => candidate.realm === realm)
+      if (!own)
         throw new ConfigError(
-          'Linear is not configured: set LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET',
+          `There is no realm "${realm}": name the number of a realm file, or nothing for the main realm`,
+        )
+      if (!own.linear)
+        throw new ConfigError(
+          `Linear is not configured in ${realm === MAIN_REALM ? '.env' : `.env.${realm}`}: set LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET`,
         )
       const store = new Store(join(config.paths.state, 'assistant.db'))
-      console.log(new LinearAuth(config, store).authorizeUrl())
+      console.log(new LinearAuth(own, store).authorizeUrl())
       store.close()
       return 0
     }
