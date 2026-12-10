@@ -25,10 +25,15 @@ export interface WebResponse {
   body: string
 }
 
-/** The link carries a one-time code: it is neither cached nor sent on to Apple as a referrer. */
+/**
+ * The link carries a one-time code, so the page is not cached and its address goes out as a bare
+ * origin. A referrer is needed all the same: the sign-in window of Apple learns from
+ * `document.referrer` which page opened it and answers only that origin; with no referrer it has
+ * nobody to hand the token to, closes, and MusicKit JS reports "Unauthorized".
+ */
 const PRIVATE = {
   'Cache-Control': 'no-store',
-  'Referrer-Policy': 'no-referrer',
+  'Referrer-Policy': 'strict-origin',
   'X-Frame-Options': 'DENY',
 }
 

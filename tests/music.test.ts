@@ -396,7 +396,9 @@ test('the sign-in page binds the token to the realm of its link once Apple accep
 
   const page = connectPage(music, code, 'Marta')
   assert.equal(page.status, 200)
-  assert.equal(page.headers['Referrer-Policy'], 'no-referrer')
+  // Apple's sign-in window answers the origin it finds in its referrer, so one must reach it,
+  // and the path with the one-time code must not.
+  assert.equal(page.headers['Referrer-Policy'], 'strict-origin')
   assert.equal(page.headers['Cache-Control'], 'no-store')
   const developer = /"developerToken":"([^"]+)"/.exec(page.body)?.[1]
   assert.ok(developer)
