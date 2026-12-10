@@ -73,8 +73,10 @@ export interface MessageRow {
   created_at: number
 }
 
-/** Cached copy of a Linear issue delegated to the assistant. */
+/** Cached copy of a Linear issue delegated to the assistant of a realm. */
 export interface TaskRow {
+  /** Key of the realm whose tracker the issue comes from. */
+  realm: string
   id: string
   identifier: string
   title: string
@@ -164,6 +166,29 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN handoff TEXT NOT NULL DEFAULT '';
   `,
   `ALTER TABLE sessions ADD COLUMN realm TEXT NOT NULL DEFAULT 'main';`,
+  // Every realm may have a tracker of its own: a task is cached under the realm it came from.
+  `
+  CREATE TABLE tasks_by_realm (
+    realm TEXT NOT NULL,
+    id TEXT NOT NULL,
+    identifier TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    state_type TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    due_date TEXT,
+    linear_project_id TEXT,
+    updated_at TEXT NOT NULL,
+    last_run_at INTEGER,
+    last_outcome TEXT,
+    running INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (realm, id)
+  );
+  INSERT INTO tasks_by_realm SELECT 'main', * FROM tasks;
+  DROP TABLE tasks;
+  ALTER TABLE tasks_by_realm RENAME TO tasks;
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -349,16 +374,25 @@ export class Store {
     )
   }
 
-  findSessionByTask(taskId: string): SessionRow | undefined {
+  /** The latest session of a realm that works on a task of its tracker. */
+  findSessionByTask(realm: string, taskId: string): SessionRow | undefined {
     return this.get<SessionRow>(
-      `SELECT * FROM sessions WHERE task_id = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM sessions WHERE realm = ? AND task_id = ? AND status != 'deleted'
+       ORDER BY created_at DESC LIMIT 1`,
+      realm,
       taskId,
     )
   }
 
-  findSessionByLinearSession(linearSessionId: string): SessionRow | undefined {
+  /** The latest session of a realm bound to an agent session of its Linear application. */
+  findSessionByLinearSession(
+    realm: string,
+    linearSessionId: string,
+  ): SessionRow | undefined {
     return this.get<SessionRow>(
-      `SELECT * FROM sessions WHERE linear_session_id = ? AND status != 'deleted' ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM sessions WHERE realm = ? AND linear_session_id = ? AND status != 'deleted'
+       ORDER BY created_at DESC LIMIT 1`,
+      realm,
       linearSessionId,
     )
   }
@@ -472,18 +506,19 @@ export class Store {
 
   // --- Task cache -------------------------------------------------------------------------
 
-  /** Stores the current state of an issue and returns its row, run history included. */
+  /** Stores the current state of an issue of a realm's tracker and returns its row, run history included. */
   upsertTask(
     task: Omit<TaskRow, 'last_run_at' | 'last_outcome' | 'running'>,
   ): TaskRow {
     this.run(
-      `INSERT INTO tasks (id, identifier, title, url, description, state_type, team_id, due_date,
+      `INSERT INTO tasks (realm, id, identifier, title, url, description, state_type, team_id, due_date,
          linear_project_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (id) DO UPDATE SET identifier = excluded.identifier, title = excluded.title,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (realm, id) DO UPDATE SET identifier = excluded.identifier, title = excluded.title,
          url = excluded.url, description = excluded.description, state_type = excluded.state_type,
          team_id = excluded.team_id, due_date = excluded.due_date,
          linear_project_id = excluded.linear_project_id, updated_at = excluded.updated_at`,
+      task.realm,
       task.id,
       task.identifier,
       task.title,
@@ -495,42 +530,68 @@ export class Store {
       task.linear_project_id,
       task.updated_at,
     )
-    return this.written(this.getTask(task.id))
+    return this.written(this.getTask(task.realm, task.id))
   }
 
-  getTask(id: string): TaskRow | undefined {
-    return this.get<TaskRow>(`SELECT * FROM tasks WHERE id = ?`, id)
-  }
-
-  listTasks(): TaskRow[] {
-    return this.all<TaskRow>(
-      `SELECT * FROM tasks ORDER BY due_date IS NULL, due_date, identifier`,
+  getTask(realm: string, id: string): TaskRow | undefined {
+    return this.get<TaskRow>(
+      `SELECT * FROM tasks WHERE realm = ? AND id = ?`,
+      realm,
+      id,
     )
   }
 
-  /** Drops cached tasks that are no longer delegated to the assistant or are closed. */
-  retainTasks(ids: string[]): void {
-    if (ids.length === 0) {
-      this.run(`DELETE FROM tasks WHERE running = 0`)
-      return
-    }
+  /** The cached tasks of a realm, the ones due soonest first. */
+  listTasks(realm: string): TaskRow[] {
+    return this.all<TaskRow>(
+      `SELECT * FROM tasks WHERE realm = ? ORDER BY due_date IS NULL, due_date, identifier`,
+      realm,
+    )
+  }
+
+  /** Drops cached tasks of a realm that are no longer delegated to its assistant or are closed. */
+  retainTasks(realm: string, ids: string[]): void {
     const marks = ids.map(() => '?').join(', ')
     this.run(
-      `DELETE FROM tasks WHERE running = 0 AND id NOT IN (${marks})`,
+      `DELETE FROM tasks WHERE realm = ? AND running = 0${ids.length > 0 ? ` AND id NOT IN (${marks})` : ''}`,
+      realm,
       ...ids,
     )
   }
 
-  markTaskRunning(id: string, running: boolean): void {
-    this.run(`UPDATE tasks SET running = ? WHERE id = ?`, running ? 1 : 0, id)
+  markTaskRunning(realm: string, id: string, running: boolean): void {
+    this.run(
+      `UPDATE tasks SET running = ? WHERE realm = ? AND id = ?`,
+      running ? 1 : 0,
+      realm,
+      id,
+    )
   }
 
-  markTaskRun(id: string, outcome: string, now: number = Date.now()): void {
+  markTaskRun(
+    realm: string,
+    id: string,
+    outcome: string,
+    now: number = Date.now(),
+  ): void {
     this.run(
-      `UPDATE tasks SET running = 0, last_run_at = ?, last_outcome = ? WHERE id = ?`,
+      `UPDATE tasks SET running = 0, last_run_at = ?, last_outcome = ? WHERE realm = ? AND id = ?`,
       now,
       outcome,
+      realm,
       id,
+    )
+  }
+
+  /**
+   * Forgets the task cache of every realm but the given ones: of a realm whose file is gone.
+   * Its number may go to someone else later, who must not find its tasks.
+   */
+  forgetTasksExcept(realms: readonly string[]): void {
+    const marks = realms.map(() => '?').join(', ')
+    this.run(
+      `DELETE FROM tasks${realms.length > 0 ? ` WHERE realm NOT IN (${marks})` : ''}`,
+      ...realms,
     )
   }
 
@@ -555,6 +616,14 @@ export class Store {
 
   kvDelete(key: string): void {
     this.run(`DELETE FROM kv WHERE key = ?`, key)
+  }
+
+  /** The keys that start with `prefix`. */
+  kvKeys(prefix: string): string[] {
+    return this.all<{ key: string }>(
+      `SELECT key FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key`,
+      prefix,
+    ).map(row => row.key)
   }
 
   // --- Unknown senders --------------------------------------------------------------------

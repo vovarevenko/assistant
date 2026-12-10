@@ -111,12 +111,18 @@ export const REALM_KEYS: readonly string[] = [
   'ICLOUD_APP_PASSWORD',
   'ICLOUD_MAIL_USERNAME',
   'CLOUDFLARE_API_TOKEN',
+  'LINEAR_CLIENT_ID',
+  'LINEAR_CLIENT_SECRET',
+  'LINEAR_WEBHOOK_SECRET',
+  'LINEAR_AUTH',
+  'LINEAR_TEAM_KEY',
+  'LINEAR_POLL_MINUTES',
 ]
 
 /**
- * Of those, what a realm takes from `.env` when its own file leaves it out. Accounts, tools and
- * the commit author are never taken over: a realm that names no mailbox must not get the
- * mailbox of another one.
+ * Of those, what a realm takes from `.env` when its own file leaves it out. Accounts, tools,
+ * the task tracker and the commit author are never taken over: a realm that names no mailbox
+ * must not get the mailbox of another one, nor its tasks.
  */
 const REALM_INHERITED = new Set(['OWNER_TIMEZONE'])
 
@@ -567,7 +573,6 @@ function parseRealm(
     Object.entries(env).filter(
       ([name]) =>
         !MAIN_ONLY.has(name) &&
-        !name.startsWith('LINEAR_') &&
         (!REALM_KEYS.includes(name) || REALM_INHERITED.has(name)),
     ),
   )

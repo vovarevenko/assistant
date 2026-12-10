@@ -119,6 +119,8 @@ export interface StartExecutorInput {
   taskId?: string
   linearSessionId?: string
   chatId?: number
+  /** The realm of a session that has neither a parent nor a chat, such as a task of its tracker. */
+  realm?: string
 }
 
 export type TurnListener = (
@@ -212,8 +214,11 @@ const deployKey = (realm: string) =>
  */
 export class Sessions {
   readonly approvals: Approvals
-  /** Set once Linear is connected; only changes what the assistant is told about its tools. */
-  linearEnabled = false
+  /**
+   * The realms whose Linear application is installed; only changes what the assistant of the
+   * realm is told about its tools.
+   */
+  readonly linearRealms = new Set<string>()
 
   private readonly config: Config
   private readonly store: Store
@@ -299,6 +304,13 @@ export class Sessions {
         `The realm "${session.realm}" of this session is not configured any more`,
       )
     }
+    return realm
+  }
+
+  /** A configured realm by its key. */
+  private realmByKey(key: string): Realm {
+    const realm = this.realms.get(key)
+    if (!realm) throw new SessionError(`Realm "${key}" is not configured`)
     return realm
   }
 
@@ -530,7 +542,7 @@ export class Sessions {
     const realm = this.realmOf(session)
     const now = Date.now()
     const task = session.task_id
-      ? this.store.getTask(session.task_id)
+      ? this.store.getTask(session.realm, session.task_id)
       : undefined
     if (session.kind === 'assistant') {
       return assistantPrompt(realm.config, {
@@ -540,8 +552,7 @@ export class Sessions {
         sessions: this.store.listSessions(realm.key),
         connectors: realm.connectors,
         limits: this.limits.current(),
-        // The task tracker is connected to the main realm only.
-        linearEnabled: this.linearEnabled && realm === this.realms.main,
+        linearEnabled: this.linearRealms.has(realm.key),
         task,
         now,
       })
@@ -1095,14 +1106,14 @@ export class Sessions {
 
   /**
    * Starts an executor session in a project folder, in a new thread unless `background` is set.
-   * The session belongs to the realm of its parent or of its chat, and to the main realm when
-   * it has neither.
+   * The session belongs to the realm of its parent or of its chat; with neither, to the realm
+   * it is started for, the main realm when none is named.
    */
   async startExecutor(input: StartExecutorInput): Promise<SessionRow> {
     const realm = input.parent
       ? this.realmOf(input.parent)
       : input.chatId === undefined
-        ? this.realms.main
+        ? this.realmByKey(input.realm ?? MAIN_REALM)
         : this.realmOfChat(input.chatId)
     const card = this.projectOrThrow(realm, input.project)
     const cwd = this.projectDir(realm, card)
@@ -1147,10 +1158,11 @@ export class Sessions {
   }
 
   /**
-   * Starts an assistant-profile session without a chat, for a task that needs personal tools.
-   * Tasks come from the tracker, which is connected to the main realm.
+   * Starts an assistant-profile session of a realm without a chat, for a task of the realm's
+   * tracker that needs personal tools.
    */
   startBackgroundAssistant(input: {
+    realm: string
     title: string
     brief: string
     taskId?: string
@@ -1158,9 +1170,11 @@ export class Sessions {
     model?: string
     effort?: string
   }): SessionRow {
+    const realm = this.realmByKey(input.realm)
     const session = this.store.createSession({
       kind: 'assistant',
-      cwd: this.realms.main.home.dir,
+      realm: realm.key,
+      cwd: realm.home.dir,
       title: clip(input.title, TITLE_LIMIT),
       taskId: input.taskId ?? null,
       linearSessionId: input.linearSessionId ?? null,

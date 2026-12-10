@@ -10,8 +10,9 @@ import { readSessions, Store } from '../src/store.ts'
 const CHAT = 111_000_111
 const DAY = 86_400_000
 
-function task(id: string, identifier: string) {
+function task(id: string, identifier: string, realm = 'main') {
   return {
+    realm,
     id,
     identifier,
     title: `Task ${identifier}`,
@@ -128,7 +129,7 @@ test('a turn running at a restart of the gateway is recorded as interrupted', ()
   })
   before.updateSession(quiet.id, { last_turn: 'ok', turn_status: 'done' })
   before.upsertTask(task('1', 'A-1'))
-  before.markTaskRunning('1', true)
+  before.markTaskRunning('main', '1', true)
   before.close()
 
   const after = new Store(path)
@@ -148,7 +149,7 @@ test('a turn running at a restart of the gateway is recorded as interrupted', ()
   const untouched = after.getSession(quiet.id)
   assert.equal(untouched?.last_turn, 'ok')
   assert.equal(untouched.turn_status, 'done')
-  assert.equal(after.getTask('1')?.running, 0)
+  assert.equal(after.getTask('main', '1')?.running, 0)
   after.close()
 })
 
@@ -218,21 +219,122 @@ test('the task cache keeps run history across syncs and drops tasks that are gon
   const store = new Store(':memory:')
   store.upsertTask(task('1', 'A-1'))
   store.upsertTask(task('2', 'A-2'))
-  store.markTaskRun('1', 'done', 1_000)
+  store.markTaskRun('main', '1', 'done', 1_000)
   store.upsertTask({ ...task('1', 'A-1'), title: 'Renamed' })
-  assert.equal(store.getTask('1')?.title, 'Renamed')
-  assert.equal(store.getTask('1')?.last_run_at, 1_000)
-  assert.equal(store.getTask('1')?.last_outcome, 'done')
+  assert.equal(store.getTask('main', '1')?.title, 'Renamed')
+  assert.equal(store.getTask('main', '1')?.last_run_at, 1_000)
+  assert.equal(store.getTask('main', '1')?.last_outcome, 'done')
 
-  store.markTaskRunning('2', true)
-  store.retainTasks(['1'])
+  store.markTaskRunning('main', '2', true)
+  store.retainTasks('main', ['1'])
   assert.ok(
-    store.getTask('2'),
+    store.getTask('main', '2'),
     'a running task is kept even if Linear no longer lists it',
   )
-  store.markTaskRunning('2', false)
-  store.retainTasks(['1'])
-  assert.equal(store.getTask('2'), undefined)
+  store.markTaskRunning('main', '2', false)
+  store.retainTasks('main', ['1'])
+  assert.equal(store.getTask('main', '2'), undefined)
+})
+
+test('the task cache of a realm holds the tasks of its own tracker alone', () => {
+  const store = new Store(':memory:')
+  store.upsertTask(task('1', 'A-1'))
+  store.upsertTask(task('2', 'B-2', '2'))
+  // One issue id in two realms: two workspaces never share one, the cache keeps them apart anyway.
+  store.upsertTask({ ...task('3', 'B-3', '2'), title: 'Of realm 2' })
+  store.upsertTask({ ...task('3', 'A-3'), title: 'Of the main realm' })
+  assert.deepEqual(
+    store.listTasks('main').map(row => row.identifier),
+    ['A-1', 'A-3'],
+  )
+  assert.deepEqual(
+    store.listTasks('2').map(row => row.identifier),
+    ['B-2', 'B-3'],
+  )
+  assert.equal(store.getTask('2', '1'), undefined)
+  assert.equal(store.getTask('2', '3')?.title, 'Of realm 2')
+
+  store.markTaskRunning('2', '3', true)
+  assert.equal(store.getTask('main', '3')?.running, 0)
+  store.markTaskRun('main', '3', 'done', 5)
+  assert.equal(store.getTask('2', '3')?.last_run_at, null)
+
+  // A sync of one realm drops nothing of another.
+  store.retainTasks('main', [])
+  assert.deepEqual(store.listTasks('main'), [])
+  assert.equal(store.listTasks('2').length, 2)
+
+  store.forgetTasksExcept(['main'])
+  assert.deepEqual(store.listTasks('2'), [], 'a removed realm leaves no tasks')
+})
+
+test('the sessions of a task are found within the realm of its tracker', () => {
+  const store = new Store(':memory:')
+  const main = store.createSession({
+    kind: 'assistant',
+    cwd: '/home',
+    taskId: 'issue',
+    linearSessionId: 'agent-session',
+  })
+  const other = store.createSession({
+    kind: 'assistant',
+    realm: '2',
+    cwd: '/realms/2/home',
+    taskId: 'issue',
+    linearSessionId: 'agent-session',
+  })
+  assert.equal(store.findSessionByTask('main', 'issue')?.id, main.id)
+  assert.equal(store.findSessionByTask('2', 'issue')?.id, other.id)
+  assert.equal(store.findSessionByTask('3', 'issue'), undefined)
+  assert.equal(
+    store.findSessionByLinearSession('2', 'agent-session')?.id,
+    other.id,
+  )
+  assert.equal(
+    store.findSessionByLinearSession('main', 'agent-session')?.id,
+    main.id,
+  )
+})
+
+test('tasks cached before realms had trackers belong to the main realm', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-store-'))
+  const path = join(dir, 'assistant.db')
+  const before = new Store(path)
+  before.close()
+  // Back to the last version without realms in the task cache, with one cached task.
+  const db = new DatabaseSync(path)
+  db.exec(`
+    DROP TABLE tasks;
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, identifier TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '', state_type TEXT NOT NULL, team_id TEXT NOT NULL,
+      due_date TEXT, linear_project_id TEXT, updated_at TEXT NOT NULL, last_run_at INTEGER,
+      last_outcome TEXT, running INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO tasks (id, identifier, title, url, state_type, team_id, updated_at, last_run_at, last_outcome)
+      VALUES ('1', 'A-1', 'Old', 'https://linear.app/x/issue/A-1', 'unstarted', 'team', '2026-12-08', 7, 'done');
+    PRAGMA user_version = 6;
+  `)
+  db.close()
+  const after = new Store(path)
+  const row = after.getTask('main', '1')
+  assert.equal(row?.title, 'Old')
+  assert.equal(row.last_run_at, 7)
+  assert.equal(row.last_outcome, 'done')
+  assert.deepEqual(after.listTasks('2'), [])
+  after.close()
+})
+
+test('key-value keys are listed by prefix', () => {
+  const store = new Store(':memory:')
+  store.kvSet('linear:token', 1)
+  store.kvSet('linear:token:2', 2)
+  store.kvSet('linear:token:3', 3)
+  store.kvSet('linear_token:4', 4)
+  assert.deepEqual(store.kvKeys('linear:token:'), [
+    'linear:token:2',
+    'linear:token:3',
+  ])
 })
 
 test('key-value entries round-trip as JSON', () => {

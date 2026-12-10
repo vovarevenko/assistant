@@ -53,9 +53,11 @@ const STATE_TYPES: Record<TaskState, string> = {
 export class TaskError extends Error {}
 
 function toRow(
+  realm: string,
   issue: LinearIssue,
 ): Omit<TaskRow, 'last_run_at' | 'last_outcome' | 'running'> {
   return {
+    realm,
     id: issue.id,
     identifier: issue.identifier,
     title: issue.title,
@@ -95,8 +97,10 @@ function mergeMeta(meta: TaskMeta, draft: TaskDraft): TaskMeta {
 /**
  * Tasks are Linear issues. This service creates and edits them and keeps a local cache of
  * the issues delegated to the assistant; the cache is rebuilt from Linear at any time.
+ * One service serves one realm: its application, its workspace, its projects.
  */
 export class Tasks {
+  readonly realm: string
   private readonly api: LinearApi
   private readonly store: Store
   private readonly projects: Projects
@@ -111,6 +115,7 @@ export class Tasks {
     api: LinearApi
     projects: Projects
   }) {
+    this.realm = deps.config.realm
     this.api = deps.api
     this.store = deps.store
     this.projects = deps.projects
@@ -160,23 +165,24 @@ export class Tasks {
   /** Pulls the issues delegated to the assistant into the cache and drops the ones that are gone. */
   async sync(): Promise<void> {
     const issues = await this.api.delegatedIssues()
-    for (const issue of issues) this.store.upsertTask(toRow(issue))
-    this.store.retainTasks(issues.map(issue => issue.id))
-    log.debug('tasks synced', { count: issues.length })
+    for (const issue of issues) this.store.upsertTask(toRow(this.realm, issue))
+    this.store.retainTasks(
+      this.realm,
+      issues.map(issue => issue.id),
+    )
+    log.debug('tasks synced', { realm: this.realm, count: issues.length })
   }
 
   list(): TaskRow[] {
-    return this.store.listTasks()
+    return this.store.listTasks(this.realm)
   }
 
   /** Finds a cached task by identifier (ENG-12) or id. */
   find(ref: string): TaskRow | undefined {
     const needle = ref.trim().toLowerCase()
-    return this.store
-      .listTasks()
-      .find(
-        task => task.id === needle || task.identifier.toLowerCase() === needle,
-      )
+    return this.list().find(
+      task => task.id === needle || task.identifier.toLowerCase() === needle,
+    )
   }
 
   /** A task by identifier or id, fetched from Linear when it is not in the cache. */
@@ -187,7 +193,7 @@ export class Tasks {
   }
 
   private remember(issue: LinearIssue): TaskRow {
-    return this.store.upsertTask(toRow(issue))
+    return this.store.upsertTask(toRow(this.realm, issue))
   }
 
   /** Linear project of a project card, created on first use and saved to the card. */

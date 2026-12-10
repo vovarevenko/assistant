@@ -32,7 +32,7 @@ export interface ToolDeps {
   home: Home
   projects: Projects
   deployer: Deployer
-  /** Absent when Linear is not connected, and in every realm but the main one. */
+  /** The tasks of the realm's own tracker; absent when its file configures no Linear or its application is not installed. */
   tasks?: Tasks
 }
 

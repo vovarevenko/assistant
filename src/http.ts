@@ -8,6 +8,7 @@ import {
 
 import type { Config } from './config.ts'
 import type { LinearAuth } from './linear/auth.ts'
+import { linearRoute } from './linear/paths.ts'
 import { logger } from './log.ts'
 import type { AppleMusic } from './music/api.ts'
 import {
@@ -69,12 +70,20 @@ function send(
   response.end(body)
 }
 
-export interface HttpDeps {
+/** What the gateway serves to the Linear application of a realm. */
+export interface HttpTracker {
   config: Config
-  auth?: LinearAuth
-  runner?: TaskRunner
-  /** Called once the Linear application has been installed through the browser. */
-  onLinearInstalled?: () => void
+  auth: Pick<LinearAuth, 'authorizeUrl' | 'completeAuthorization'>
+  runner: Pick<TaskRunner, 'handleAgentSessionEvent'>
+}
+
+export interface HttpDeps {
+  /** Settings of the instance: the configuration of the main realm. */
+  config: Config
+  /** The trackers of the realms that configure Linear, by realm key. */
+  trackers?: { get(realm: string): HttpTracker | undefined }
+  /** Called once the Linear application of `realm` has been installed through the browser. */
+  onLinearInstalled?: (realm: string) => void
   /** Apple Music of the instance: its sign-in page lives here. */
   music?: AppleMusic
   /** Called once the owner of `realm` has connected Apple Music through the browser. */
@@ -89,18 +98,21 @@ function reply(response: ServerResponse, web: WebResponse): void {
 /**
  * The gateway's only inbound surface: Linear webhooks, the Linear installation redirect, the
  * sign-in page of Apple Music and a health check. It listens on localhost; the public address
- * is a tunnel in front of it.
+ * is a tunnel in front of it. Every realm with a tracker has its own Linear paths, see
+ * `linearPath`: a webhook is checked against the secret of the realm its path names and goes
+ * to that realm's tasks alone.
  */
 export function startHttp(deps: HttpDeps): Server {
-  const { config, auth, runner } = deps
+  const { config } = deps
   const seen: string[] = []
 
   const handleWebhook = async (
     request: IncomingMessage,
     response: ServerResponse,
+    tracker: HttpTracker | undefined,
   ): Promise<void> => {
-    const secret = config.linear?.webhookSecret
-    if (!secret || !runner) {
+    const secret = tracker?.config.linear?.webhookSecret
+    if (!tracker || !secret) {
       send(response, 404, 'not configured')
       return
     }
@@ -140,7 +152,7 @@ export function startHttp(deps: HttpDeps): Server {
       payload.agentSession &&
       payload.action
     ) {
-      runner
+      tracker.runner
         .handleAgentSessionEvent(payload as AgentSessionEvent)
         .catch((error: unknown) => {
           log.error('agent session event failed', { error })
@@ -158,22 +170,23 @@ export function startHttp(deps: HttpDeps): Server {
       return
     }
 
-    if (request.method === 'POST' && url.pathname === '/linear/webhook')
-      return handleWebhook(request, response)
+    const route = linearRoute(url.pathname)
+    const tracker = route ? deps.trackers?.get(route.realm) : undefined
+    if (request.method === 'POST' && route?.endpoint === 'webhook')
+      return handleWebhook(request, response, tracker)
 
     if (
       request.method === 'GET' &&
-      url.pathname === '/linear/oauth/start' &&
-      auth &&
-      config.linear?.auth === 'oauth'
+      route?.endpoint === 'oauth/start' &&
+      tracker?.config.linear?.auth === 'oauth'
     ) {
-      send(response, 302, '', { Location: auth.authorizeUrl() })
+      send(response, 302, '', { Location: tracker.auth.authorizeUrl() })
       return
     }
     if (
       request.method === 'GET' &&
-      url.pathname === '/linear/oauth/callback' &&
-      auth
+      route?.endpoint === 'oauth/callback' &&
+      tracker
     ) {
       const code = url.searchParams.get('code')
       const state = url.searchParams.get('state')
@@ -181,8 +194,8 @@ export function startHttp(deps: HttpDeps): Server {
         send(response, 400, 'Linear did not return a code')
         return
       }
-      await auth.completeAuthorization(code, state)
-      deps.onLinearInstalled?.()
+      await tracker.auth.completeAuthorization(code, state)
+      deps.onLinearInstalled?.(route.realm)
       send(response, 200, t('linear.installed'))
       return
     }

@@ -533,6 +533,9 @@ test('an agent of one realm gets no tool, token or folder of another', () => {
       {
         TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID),
         CLOUDFLARE_API_TOKEN: 'realm-cloudflare-token',
+        LINEAR_CLIENT_ID: 'realm-linear-id',
+        LINEAR_CLIENT_SECRET: 'realm-linear-secret',
+        LINEAR_WEBHOOK_SECRET: 'realm-webhook-secret',
       },
     ],
     {
@@ -541,6 +544,9 @@ test('an agent of one realm gets no tool, token or folder of another', () => {
       GIT_USER_EMAIL: 'main@example.com',
       ICLOUD_USERNAME: 'main@icloud.com',
       ICLOUD_APP_PASSWORD: 'main-app-password',
+      LINEAR_CLIENT_ID: 'main-linear-id',
+      LINEAR_CLIENT_SECRET: 'main-linear-secret',
+      LINEAR_WEBHOOK_SECRET: 'main-webhook-secret',
     },
   )
   assert.ok(realm)
@@ -572,6 +578,11 @@ test('an agent of one realm gets no tool, token or folder of another', () => {
       'main@example.com',
       'main@icloud.com',
       'main-app-password',
+      // The trackers of both realms belong to the gateway: no agent gets their keys.
+      'main-linear-secret',
+      'main-webhook-secret',
+      'realm-linear-secret',
+      'realm-webhook-secret',
       String(PRIMARY_ID),
       String(SECOND_ID),
       String(OTHER_REALM_ID),

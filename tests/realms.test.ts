@@ -146,7 +146,7 @@ test('a realm file sets nothing that belongs to the instance', () => {
           realmFile('2', {
             TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID),
             ASSISTANT_MODEL: 'haiku',
-            LINEAR_CLIENT_ID: 'id',
+            SESSION_TTL_DAYS: '1',
           }),
         ],
         '/repo',
@@ -154,7 +154,7 @@ test('a realm file sets nothing that belongs to the instance', () => {
     (error: unknown) => {
       assert.ok(error instanceof ConfigError)
       assert.match(error.message, /\.env\.2/)
-      assert.match(error.message, /ASSISTANT_MODEL, LINEAR_CLIENT_ID/)
+      assert.match(error.message, /ASSISTANT_MODEL, SESSION_TTL_DAYS/)
       return true
     },
   )

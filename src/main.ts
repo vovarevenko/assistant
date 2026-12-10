@@ -6,22 +6,20 @@ import { runAsUser } from './agent/spawn.ts'
 import { type Config, ConfigError, loadConfigs } from './config.ts'
 import { startHttp } from './http.ts'
 import { Limits } from './limits.ts'
-import { LinearApi } from './linear/api.ts'
-import { LinearAuth } from './linear/auth.ts'
+import { linearUrl } from './linear/paths.ts'
 import { logger } from './log.ts'
 import { MusicAccounts } from './music/accounts.ts'
 import { AppleMusic } from './music/api.ts'
 import { DeveloperTokens } from './music/developer.ts'
 import { Realms } from './realms.ts'
-import { TaskRunner } from './runner.ts'
 import { startScheduler } from './scheduler.ts'
 import { Sessions } from './sessions/service.ts'
 import { Store } from './store.ts'
-import { Tasks } from './tasks.ts'
 import { attachHandlers, createBot, runBot } from './telegram/bot.ts'
 import { TelegramTransport } from './telegram/transport.ts'
 import { selectLanguage, t } from './texts.ts'
 import { toolServers } from './tools.ts'
+import { Trackers } from './trackers.ts'
 
 const log = logger('main')
 
@@ -122,7 +120,6 @@ async function main(): Promise<void> {
       })
     : undefined
   const realms = Realms.from(configs, { music })
-  const { projects } = realms.main
   for (const { config: own } of realms.all) {
     for (const dir of [
       own.paths.workspace,
@@ -143,23 +140,11 @@ async function main(): Promise<void> {
   const transport = new TelegramTransport(bot)
   const sessions = new Sessions({ config, store, transport, limits, realms })
 
-  // The task tracker is connected to the main realm: its projects, its sessions.
-  const auth = config.linear ? new LinearAuth(config, store) : undefined
-  const api = auth ? new LinearApi(auth) : undefined
-  const tasks = api ? new Tasks({ config, store, api, projects }) : undefined
-  const runner =
-    api && tasks
-      ? new TaskRunner({
-          config,
-          store,
-          tasks,
-          api,
-          sessions,
-          limits,
-          projects,
-        })
-      : undefined
-  sessions.linearEnabled = Boolean(auth?.installed)
+  // Each realm whose file configures Linear has a tracker of its own: its application, its
+  // workspace, its projects and sessions.
+  const trackers = Trackers.create({ realms, store, sessions, limits })
+  for (const tracker of trackers.all)
+    if (tracker.auth.installed) sessions.linearRealms.add(tracker.realm)
 
   sessions.setToolFactory(session => {
     const realm = realms.get(session.realm)
@@ -170,32 +155,33 @@ async function main(): Promise<void> {
         home: realm.home,
         projects: realm.projects,
         deployer: realm.deployer,
-        tasks: realm === realms.main && auth?.installed ? tasks : undefined,
+        tasks: trackers.installed(realm.key)?.tasks,
       },
       session,
     )
   })
   attachHandlers(bot, realms, sessions)
 
-  const installUrl = `${config.http.baseUrl}/linear/oauth/start`
   const http = startHttp({
     config,
-    auth,
-    runner,
-    onLinearInstalled: () => {
-      sessions.linearEnabled = true
-      void api
-        ?.viewer()
+    trackers,
+    onLinearInstalled: realm => {
+      const tracker = trackers.get(realm)
+      if (!tracker) return
+      sessions.linearRealms.add(realm)
+      void tracker.api
+        .viewer()
         .then(viewer =>
           sessions.notify(
             t(
               viewer.isAssignable ? 'linear.connected' : 'linear.notAssignable',
               { name: viewer.name },
             ),
+            { chatId: tracker.config.telegram.primaryUserId },
           ),
         )
         .catch((error: unknown) => {
-          log.error('linear viewer check failed', { error })
+          log.error('linear viewer check failed', { realm, error })
         })
     },
     music,
@@ -209,7 +195,7 @@ async function main(): Promise<void> {
   const stopScheduler = startScheduler({
     sessions,
     homes,
-    runner: () => (auth?.installed ? runner : undefined),
+    trackers,
   })
 
   let stopping = false
@@ -269,9 +255,18 @@ async function main(): Promise<void> {
   // A restart for any other reason must not be mistaken for the end of a deploy, and a deploy
   // the restart cut short in another realm has nothing left to report to.
   sessions.forgetDeploys()
-  if (auth && !auth.installed) {
-    await sessions.notify(t('linear.notInstalled', { url: installUrl }))
-  }
+  await Promise.all(
+    trackers.all
+      .filter(tracker => !tracker.auth.installed)
+      .map(tracker =>
+        sessions.notify(
+          t('linear.notInstalled', {
+            url: linearUrl(tracker.config, 'oauth/start'),
+          }),
+          { chatId: tracker.config.telegram.primaryUserId },
+        ),
+      ),
+  )
 
   await runBot(bot)
 }

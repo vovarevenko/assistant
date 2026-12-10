@@ -1,7 +1,7 @@
 import type { Home } from './home.ts'
 import { logger } from './log.ts'
-import type { TaskRunner } from './runner.ts'
 import type { Sessions } from './sessions/service.ts'
+import type { Trackers } from './trackers.ts'
 
 const log = logger('scheduler')
 
@@ -13,8 +13,8 @@ export interface SchedulerDeps {
   sessions: Sessions
   /** The home repository of every realm. */
   homes: Home[]
-  /** Absent when Linear is not connected or its application is not installed yet. */
-  runner: () => TaskRunner | undefined
+  /** The task trackers of the realms; a realm whose application is not installed yet is left out. */
+  trackers: Pick<Trackers, 'tick'>
 }
 
 /** A periodic job whose failure is logged and does not stop the following runs. */
@@ -31,7 +31,7 @@ function guarded(name: string, job: () => Promise<unknown>): () => void {
  * repositories, delete expired sessions. Returns a function that stops them.
  */
 export function startScheduler(deps: SchedulerDeps): () => void {
-  const tick = guarded('task tick', async () => deps.runner()?.tick())
+  const tick = guarded('task tick', () => deps.trackers.tick())
   const sync = guarded('home sync', () =>
     Promise.all(deps.homes.map(home => home.sync())),
   )

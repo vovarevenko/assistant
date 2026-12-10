@@ -1,11 +1,5 @@
-import { probe } from './agent/probe.ts'
 import type { Config } from './config.ts'
-import {
-  canRunBackground,
-  type Limits,
-  needsUsageProbe,
-  shouldDrainIdle,
-} from './limits.ts'
+import { canRunBackground, type Limits } from './limits.ts'
 import type { AgentActivityContent, LinearApi } from './linear/api.ts'
 import { decide, nextRun, parseTask, type TaskMeta } from './linear/meta.ts'
 import { logger } from './log.ts'
@@ -18,9 +12,11 @@ import { t } from './texts.ts'
 
 const log = logger('runner')
 
-/** One background task at a time: gentle on the subscription limits and on a small server. */
+/**
+ * One background task of a realm at a time: gentle on the subscription limits and on a small
+ * server. Idle tasks of all realms share one more rule, see `BackgroundWork`.
+ */
 const MAX_BACKGROUND_RUNS = 1
-const PROBE_INTERVAL_MS = 3_600_000
 const OPEN_STATES = new Set(['triage', 'backlog', 'unstarted'])
 /** Heads what the owner wrote in Linear, to tell it apart from the task description. */
 const OWNER_MESSAGE = 'Message from the owner in the task tracker:'
@@ -37,6 +33,7 @@ export interface AgentSessionEvent {
 }
 
 export interface RunnerDeps {
+  /** The configuration of the realm whose tracker this runner serves. */
   config: Config
   store: Store
   tasks: Tasks
@@ -46,32 +43,48 @@ export interface RunnerDeps {
   projects: Projects
 }
 
+/** What a tick of one realm leaves for the instance to decide. */
+export interface TickResult {
+  /** A background task of the realm runs or has just started, or due tasks wait for the limits. */
+  busy: boolean
+  /** The idle task the realm would run next on spare capacity. */
+  idle?: TaskRow
+}
+
 function firstLine(text: string, limit = 200): string {
   const line = text.trim().split('\n')[0] ?? ''
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
 }
 
 /**
- * Executes tasks: decides when each delegated issue runs, starts a session for it and
- * writes the outcome back to Linear and, when it matters, to Telegram.
+ * Executes the tasks of one realm: decides when each issue delegated to its assistant runs,
+ * starts a session of the realm for it and writes the outcome back to the realm's Linear and,
+ * when it matters, to the primary account of the realm in Telegram.
  */
 export class TaskRunner {
+  readonly realm: string
   private readonly deps: RunnerDeps
   private syncedAt = 0
-  private probedAt = 0
   private ticking = false
   private limitNoticeSent = false
 
   constructor(deps: RunnerDeps) {
     this.deps = deps
+    this.realm = deps.config.realm
     deps.sessions.onTurnEnd((session, outcome) =>
-      this.onTurnEnd(session, outcome),
+      session.realm === this.realm
+        ? this.onTurnEnd(session, outcome)
+        : Promise.resolve(),
     )
   }
 
-  /** Called on a timer: refreshes the task cache and starts whatever is due. */
-  async tick(now: number = Date.now()): Promise<void> {
-    if (this.ticking) return
+  /**
+   * Called on a timer: refreshes the task cache and starts whatever is due. An idle task is
+   * not started here: it is returned, and the instance decides which realm's idle task gets
+   * the spare capacity.
+   */
+  async tick(now: number = Date.now()): Promise<TickResult> {
+    if (this.ticking) return { busy: true }
     this.ticking = true
     try {
       const { config, tasks, limits } = this.deps
@@ -92,32 +105,22 @@ export class TaskRunner {
         if (decision === 'run') due.push(task)
         else if (decision === 'idle') idle.push(task)
       }
-      if (running >= MAX_BACKGROUND_RUNS) return
+      if (running >= MAX_BACKGROUND_RUNS) return { busy: true }
 
       const [nextDue] = due
       if (nextDue) {
         if (!canRunBackground(limits.current(), config.limits, now)) {
           await this.noticeLimit(due.length)
-          return
+          return { busy: true }
         }
         this.limitNoticeSent = false
         await this.start(nextDue)
-        return
+        return { busy: true }
       }
-
-      const [nextIdle] = idle
-      if (!nextIdle) return
-      if (
-        needsUsageProbe(limits.current(), now) &&
-        now - this.probedAt >= PROBE_INTERVAL_MS
-      ) {
-        this.probedAt = now
-        await probe(config, limits)
-      }
-      if (shouldDrainIdle(limits.current(), config.limits, now))
-        await this.start(nextIdle)
+      return { busy: false, idle: idle[0] }
     } catch (error) {
-      log.error('task tick failed', { error })
+      log.error('task tick failed', { realm: this.realm, error })
+      return { busy: false }
     } finally {
       this.ticking = false
     }
@@ -140,14 +143,19 @@ export class TaskRunner {
       : 'none'
   }
 
+  /** A message from the gateway to the primary account of the realm. */
+  private notify(markdown: string, silent = false): Promise<void> {
+    return this.deps.sessions.notify(markdown, {
+      silent,
+      chatId: this.deps.config.telegram.primaryUserId,
+    })
+  }
+
   /** One message when background work stops for the limits, not one per tick. */
   private async noticeLimit(waiting: number): Promise<void> {
     if (this.limitNoticeSent) return
     this.limitNoticeSent = true
-    await this.deps.sessions.notify(
-      t('limits.backgroundPaused', { count: waiting }),
-      { silent: true },
-    )
+    await this.notify(t('limits.backgroundPaused', { count: waiting }), true)
   }
 
   /** A webhook from Linear: an issue was delegated to the assistant, or the owner wrote into its agent session. */
@@ -159,8 +167,8 @@ export class TaskRunner {
 
     if (event.action === 'prompted') {
       const existing =
-        store.findSessionByLinearSession(linearSessionId) ??
-        store.findSessionByTask(issueId)
+        store.findSessionByLinearSession(this.realm, linearSessionId) ??
+        store.findSessionByTask(this.realm, issueId)
       if (event.agentActivity?.signal === 'stop') {
         if (existing) await sessions.interrupt(existing.id)
         await this.activity(linearSessionId, {
@@ -190,7 +198,10 @@ export class TaskRunner {
 
     const task = await tasks.get(issueId)
     // A session the gateway opened itself for a run that is already under way.
-    if (task.running || store.findSessionByLinearSession(linearSessionId))
+    if (
+      task.running ||
+      store.findSessionByLinearSession(this.realm, linearSessionId)
+    )
       return
     const decision = this.decision(task, Date.now())
     if (decision === 'run') {
@@ -236,13 +247,14 @@ export class TaskRunner {
       .join('\n')
   }
 
-  private async start(
+  /** Starts a session of the realm for a task. The instance calls it for the idle task it picked. */
+  async start(
     task: TaskRow,
     linearSessionId?: string,
     ownerMessage?: string,
   ): Promise<void> {
     const { store, tasks, api, sessions, projects } = this.deps
-    store.markTaskRunning(task.id, true)
+    store.markTaskRunning(this.realm, task.id, true)
     try {
       const { meta, body } = parseTask(task.description)
       const linearSession =
@@ -269,6 +281,7 @@ export class TaskRunner {
         meta.project && projects.get(meta.project) ? meta.project : undefined
       if (project) {
         await sessions.startExecutor({
+          realm: this.realm,
           project,
           brief,
           title,
@@ -282,6 +295,7 @@ export class TaskRunner {
         })
       } else {
         sessions.startBackgroundAssistant({
+          realm: this.realm,
           title,
           brief,
           taskId: task.id,
@@ -291,13 +305,18 @@ export class TaskRunner {
         })
       }
       log.info('task started', {
+        realm: this.realm,
         task: task.identifier,
         project: project ?? 'assistant',
       })
     } catch (error) {
-      store.markTaskRun(task.id, 'failed')
-      log.error('cannot start task', { task: task.identifier, error })
-      await sessions.notify(
+      store.markTaskRun(this.realm, task.id, 'failed')
+      log.error('cannot start task', {
+        realm: this.realm,
+        task: task.identifier,
+        error,
+      })
+      await this.notify(
         t('task.startFailed', {
           task: `[${task.identifier}](${task.url})`,
           reason: error instanceof Error ? error.message : String(error),
@@ -312,7 +331,7 @@ export class TaskRunner {
   ): Promise<void> {
     if (!session.task_id) return
     const { store, sessions } = this.deps
-    const task = store.getTask(session.task_id)
+    const task = store.getTask(this.realm, session.task_id)
     if (!task) return
 
     const explicit = sessions.takeReport(session.id)
@@ -363,7 +382,7 @@ export class TaskRunner {
           log.warn('linear comment failed', { error })
         })
 
-    store.markTaskRun(task.id, report.status)
+    store.markTaskRun(this.realm, task.id, report.status)
     if (report.status === 'done') {
       const next: TaskMeta | undefined = nextRun(
         meta,
@@ -407,9 +426,9 @@ export class TaskRunner {
       return
     }
     if (meta.report !== 'silent') {
-      await sessions.notify(
+      await this.notify(
         `✅ ${link} ${task.title} — ${firstLine(report.summary)}`,
-        { silent: true },
+        true,
       )
     }
     // Nothing more will happen in a finished session that has no chat.
