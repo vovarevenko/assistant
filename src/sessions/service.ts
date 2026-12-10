@@ -1,4 +1,11 @@
-import { rmSync } from 'node:fs'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+  rmSync,
+} from 'node:fs'
 import { join } from 'node:path'
 
 import type {
@@ -6,24 +13,49 @@ import type {
   PermissionResult,
 } from '@anthropic-ai/claude-agent-sdk'
 
-import { buildOptions } from '../agent/options.ts'
+import {
+  buildOptions,
+  folderCheck,
+  type OptionsInput,
+  STARTED_ELSEWHERE,
+} from '../agent/options.ts'
 import {
   classifyAssistantCall,
   classifyExecutorCall,
   describeCall,
 } from '../agent/permissions.ts'
 import { assistantPrompt, executorPrompt, shortId } from '../agent/prompt.ts'
-import type { Config } from '../config.ts'
-import type { Connector } from '../connectors.ts'
-import type { Home } from '../home.ts'
+import { closedPaths, executorHome, PROCESSES } from '../agent/settings.ts'
+import { awaitsClone, cloneProject } from '../clone.ts'
+import { type Config, MAIN_REALM } from '../config.ts'
+import {
+  closedReal,
+  foldName,
+  inboxRoot,
+  LEADS_ELSEWHERE,
+  openedAt,
+  overlaps,
+  real,
+  realOutside,
+  realWithin,
+  whyUnfollowed,
+  within,
+} from '../files.ts'
 import type { Limits } from '../limits.ts'
 import { logger } from '../log.ts'
-import type { ProjectCard, Projects } from '../projects.ts'
+import { programPlaceOf, programPlaces } from '../programs.ts'
+import { folderPath, type ProjectCard } from '../projects.ts'
 import { quoteExcerpt, reactionInput } from '../reactions.ts'
+import type { Realm, Realms } from '../realms.ts'
 import type { SessionRow, Store } from '../store.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
-import type { ChatTarget, SendOptions, Transport } from '../transport.ts'
+import type {
+  ChatTarget,
+  OutgoingFile,
+  SendOptions,
+  Transport,
+} from '../transport.ts'
 import { Approvals } from './approvals.ts'
 import {
   LiveSession,
@@ -31,6 +63,12 @@ import {
   type TurnOrigin,
   type TurnOutcome,
 } from './live.ts'
+
+/** Devices: under `/dev/fd` the gateway's own open files appear by number. */
+const DEVICES = '/dev'
+
+/** The largest file a bot sends to Telegram. */
+const SEND_LIMIT = 50 * 1024 * 1024
 
 const log = logger('sessions')
 
@@ -92,13 +130,12 @@ export type ToolFactory = (
 ) => Record<string, McpServerConfig>
 
 export interface SessionsDeps {
+  /** Settings of the instance: the configuration of the main realm. */
   config: Config
   store: Store
   transport: Transport
   limits: Limits
-  home: Home
-  projects: Projects
-  connectors: Connector[]
+  realms: Realms
 }
 
 export class SessionError extends Error {}
@@ -143,13 +180,35 @@ function reasonOf(error: unknown): string {
 }
 
 const forkKey = (sessionId: string) => `fork:${sessionId}`
+
+/** The last answer of a session: the Claude session and the message it ended with. */
+const answerKey = (sessionId: string) => `answer:${sessionId}`
+
+/** Set when the conversation of a session starts over without its history. */
+const lostKey = (sessionId: string) => `lost:${sessionId}`
+
+/** Opens the first input of a conversation that started over without its history. */
+const HISTORY_LOST =
+  '[The earlier history of this session is unavailable: its conversation could not be taken up again.]'
+
+/**
+ * How Claude Code says that it cannot take up a conversation: its transcript is gone, or it
+ * cannot branch off at the message it was given. Any other failure before the process started,
+ * a restart of the gateway among them, leaves the conversation to be taken up next time.
+ */
+const NOT_FOUND = /\bNo (?:conversation|message) found with\b/u
 const backgroundKey = (chatId: number) => `background:${String(chatId)}`
-const DEPLOY_ORIGIN_KEY = 'deploy:origin'
+/** The session a running deploy reports to, one per realm: deploys of two realms may overlap. */
+const deployKey = (realm: string) =>
+  realm === MAIN_REALM ? 'deploy:origin' : `deploy:origin:${realm}`
 
 /**
  * Sessions: the conversations between the owner and agents.
  * One Telegram thread is one session. A session of kind `assistant` has the personal
  * context; a session of kind `executor` is plain Claude Code in a project folder.
+ *
+ * A session belongs to one realm for its whole life: its memory, projects, tools and the
+ * other sessions it can see are those of that realm.
  */
 export class Sessions {
   readonly approvals: Approvals
@@ -160,9 +219,7 @@ export class Sessions {
   private readonly store: Store
   private readonly transport: Transport
   private readonly limits: Limits
-  private readonly home: Home
-  private readonly projects: Projects
-  private readonly connectors: Connector[]
+  private readonly realms: Realms
 
   private readonly live = new Map<string, LiveSession>()
   private readonly aborts = new Map<string, AbortController>()
@@ -177,7 +234,19 @@ export class Sessions {
   private readonly retried = new Set<string>()
   /** Number of tool calls of a session waiting for the owner's confirmation. */
   private readonly asking = new Map<string, number>()
+  /** Clones of project repositories under way, by project folder. */
+  private readonly clones = new Map<string, Promise<void>>()
+  /** Inputs waiting for the clone the first process of their session needs, by session. */
+  private readonly awaitingClone = new Map<string, Set<TurnInput>>()
   private readonly restartAfterTurn = new Set<string>()
+  /**
+   * Sessions whose process Claude Code started outside the folder the gateway checked, with the
+   * Claude session they had before that process.
+   */
+  private readonly startedElsewhere = new Map<
+    string,
+    OptionsInput['resume'] | undefined
+  >()
   private draftSequence = Math.floor(Math.random() * 1_000_000) + 1
   private toolFactory: ToolFactory = () => ({})
 
@@ -186,10 +255,58 @@ export class Sessions {
     this.store = deps.store
     this.transport = deps.transport
     this.limits = deps.limits
-    this.home = deps.home
-    this.projects = deps.projects
-    this.connectors = deps.connectors
+    this.realms = deps.realms
     this.approvals = new Approvals(deps.transport)
+    this.detachMisplaced()
+  }
+
+  /**
+   * A session stays in the realm it was opened in. When the realm files change and its chat
+   * now belongs to another realm or to none, the session leaves the chat: the thread is free
+   * for a session of the new realm, and nothing of the old one can be continued from it.
+   * A session of a realm that has no file any more is deleted: the number of the realm may be
+   * given to someone else later, who must not find it among their sessions.
+   */
+  private detachMisplaced(): void {
+    for (const session of this.store.listSessions()) {
+      if (!this.realms.get(session.realm)) {
+        log.warn('session deleted: its realm is not configured any more', {
+          session: session.id,
+          realm: session.realm,
+        })
+        this.store.kvDelete(forkKey(session.id))
+        this.store.kvDelete(answerKey(session.id))
+        this.store.kvDelete(lostKey(session.id))
+        this.store.deleteSession(session.id)
+      } else if (
+        session.chat_id !== null &&
+        this.realms.ofAccount(session.chat_id)?.key !== session.realm
+      ) {
+        log.warn('session detached: its chat is not of its realm any more', {
+          session: session.id,
+          realm: session.realm,
+        })
+        this.store.detachSession(session.id)
+      }
+    }
+  }
+
+  /** The realm of a session. One whose realm file is gone cannot run. */
+  private realmOf(session: SessionRow): Realm {
+    const realm = this.realms.get(session.realm)
+    if (!realm) {
+      throw new SessionError(
+        `The realm "${session.realm}" of this session is not configured any more`,
+      )
+    }
+    return realm
+  }
+
+  /** The realm of a chat the bot serves. */
+  private realmOfChat(chatId: number): Realm {
+    const realm = this.realms.ofAccount(chatId)
+    if (!realm) throw new SessionError('This chat belongs to no realm')
+    return realm
   }
 
   setToolFactory(factory: ToolFactory): void {
@@ -198,11 +315,6 @@ export class Sessions {
 
   onTurnEnd(listener: TurnListener): void {
     this.listeners.push(listener)
-  }
-
-  /** Private chat with the primary owner account: proactive messages go there. */
-  get primaryChat(): number {
-    return this.config.telegram.primaryUserId
   }
 
   target(session: SessionRow): ChatTarget | undefined {
@@ -269,9 +381,11 @@ export class Sessions {
     const title = clip(firstText, TITLE_LIMIT) || t('session.new')
     const thread =
       threadId ?? (await this.transport.createThread(chatId, title))
+    const realm = this.realmOfChat(chatId)
     return this.store.createSession({
       kind: 'assistant',
-      cwd: this.home.dir,
+      realm: realm.key,
+      cwd: realm.home.dir,
       chatId,
       threadId: thread ?? null,
       title,
@@ -295,18 +409,24 @@ export class Sessions {
   }
 
   async interrupt(sessionId: string): Promise<boolean> {
+    // Inputs that wait for a clone are dropped with the process they would start.
+    const dropped = this.awaitingClone.delete(sessionId)
     const live = this.live.get(sessionId)
-    if (!live?.busy) return false
+    if (!live?.busy) return dropped
     await live.interrupt()
     return true
   }
 
   // --- Turns ------------------------------------------------------------------------------
 
-  /** Hands an input to a session, starting its process when needed. */
-  dispatch(session: SessionRow, input: TurnInput): void {
+  /**
+   * Hands an input to a session, starting its process when needed. The first process of an
+   * executor waits for the clone of its project's repository; `cloned` marks the input handed on
+   * once the clone is done.
+   */
+  dispatch(session: SessionRow, input: TurnInput, cloned = false): void {
     // Kept apart from the transcript, so that a turn cut short still shows what was asked.
-    if (input.origin === 'owner')
+    if (input.origin === 'owner' && !cloned)
       this.store.updateSession(session.id, {
         last_request: clip(input.text, REQUEST_LIMIT),
       })
@@ -326,17 +446,59 @@ export class Sessions {
       return
     }
     try {
+      const clone = cloned ? undefined : this.pendingClone(session)
+      if (clone) {
+        const waiting = this.awaitingClone.get(session.id) ?? new Set()
+        waiting.add(input)
+        this.awaitingClone.set(session.id, waiting)
+        void this.afterClone(clone, session, input)
+        return
+      }
       this.spawn(session).push(input)
       this.store.updateSession(session.id, { status: 'running' })
     } catch (error) {
-      log.error('cannot start session process', { session: session.id, error })
-      const target = this.target(session)
-      if (target) {
-        void this.send(
-          target,
-          t('session.startFailed', { reason: reasonOf(error) }),
-        )
-      }
+      this.startFailed(session, error)
+    }
+  }
+
+  /**
+   * Hands the input on once the clone it waits for is done, unless the session was stopped or
+   * deleted meanwhile: the input then goes with it.
+   */
+  private async afterClone(
+    clone: Promise<void>,
+    session: SessionRow,
+    input: TurnInput,
+  ): Promise<void> {
+    let failure: { error: unknown } | undefined
+    try {
+      await clone
+    } catch (error) {
+      failure = { error }
+    }
+    const waiting = this.awaitingClone.get(session.id)
+    const kept = waiting?.delete(input) ?? false
+    if (waiting?.size === 0) this.awaitingClone.delete(session.id)
+    const current = this.store.getSession(session.id)
+    if (!kept || current === undefined) {
+      log.info('input dropped: its session stopped during the clone', {
+        session: session.id,
+      })
+      return
+    }
+    if (failure) this.startFailed(current, failure.error)
+    else this.dispatch(current, input, true)
+  }
+
+  /** Tells the thread of a session that its process could not start. */
+  private startFailed(session: SessionRow, error: unknown): void {
+    log.error('cannot start session process', { session: session.id, error })
+    const target = this.target(session)
+    if (target) {
+      void this.send(
+        target,
+        t('session.startFailed', { reason: reasonOf(error) }),
+      )
     }
   }
 
@@ -360,34 +522,40 @@ export class Sessions {
     }
   }
 
-  private systemPrompt(session: SessionRow): string {
+  /**
+   * The text appended to Claude Code's system prompt for a session. Everything in it comes
+   * from the realm of the session: its memory, its projects, its sessions, its tools.
+   */
+  systemPrompt(session: SessionRow): string {
+    const realm = this.realmOf(session)
     const now = Date.now()
     const task = session.task_id
       ? this.store.getTask(session.task_id)
       : undefined
     if (session.kind === 'assistant') {
-      return assistantPrompt(this.config, {
+      return assistantPrompt(realm.config, {
         session,
-        home: this.home.context(),
-        projects: this.projects.list(),
-        sessions: this.store.listSessions(),
-        connectors: this.connectors,
+        home: realm.home.context(),
+        projects: realm.projects.list(),
+        sessions: this.store.listSessions(realm.key),
+        connectors: realm.connectors,
         limits: this.limits.current(),
-        linearEnabled: this.linearEnabled,
+        // The task tracker is connected to the main realm only.
+        linearEnabled: this.linearEnabled && realm === this.realms.main,
         task,
         now,
       })
     }
     const project = session.project
-      ? this.projects.get(session.project)
+      ? realm.projects.get(session.project)
       : undefined
     if (!project) {
       throw new SessionError(`Project "${session.project ?? '?'}" not found`)
     }
     const siblings = this.store
-      .listSessions()
+      .listSessions(realm.key)
       .filter(other => other.project === project.slug)
-    return executorPrompt(this.config, {
+    return executorPrompt(realm.config, {
       session,
       project,
       siblings,
@@ -396,7 +564,12 @@ export class Sessions {
     })
   }
 
-  private spawn(session: SessionRow): LiveSession {
+  private spawn(row: SessionRow): LiveSession {
+    const realm = this.realmOf(row)
+    // The folder of a project can be replaced by a link at any time, so it is checked again
+    // each time a process starts there.
+    const session =
+      row.kind === 'executor' ? this.inCheckedFolder(realm, row) : row
     const abort = new AbortController()
     const fork = this.store.kvGet<{ resume: string; at: string }>(
       forkKey(session.id),
@@ -409,7 +582,7 @@ export class Sessions {
 
     const connectorServers: Record<string, McpServerConfig> = {}
     if (session.kind === 'assistant') {
-      for (const connector of this.connectors) {
+      for (const connector of realm.connectors) {
         const { server } = connector
         if (server)
           connectorServers[connector.name] =
@@ -417,16 +590,34 @@ export class Sessions {
       }
     }
 
+    this.startedElsewhere.delete(session.id)
+    const inFolder = folderCheck(
+      session.cwd,
+      cwd => {
+        try {
+          return this.projectDir(realm, {
+            slug: session.project ?? '?',
+            dir: cwd,
+          })
+        } catch {
+          return undefined
+        }
+      },
+      () => {
+        this.startedElsewhere.set(session.id, resume)
+      },
+    )
     const options = buildOptions({
-      config: this.config,
+      config: realm.config,
       session,
       systemPrompt: this.systemPrompt(session),
       mcpServers: { ...this.toolFactory(session), ...connectorServers },
       canUseTool: (toolName, input, context) =>
         this.authorize(session.id, toolName, input, context.signal),
       abortController: abort,
-      connectors: this.connectors,
+      connectors: realm.connectors,
       resume,
+      inFolder,
     })
 
     this.draftSequence += 1
@@ -444,11 +635,19 @@ export class Sessions {
         const current = this.store.getSession(session.id)
         return current ? this.target(current) : undefined
       },
-      onClaudeSession: claudeSessionId => {
+      historyNotice: () =>
+        this.store.kvGet<boolean>(lostKey(session.id))
+          ? HISTORY_LOST
+          : undefined,
+      onClaudeSession: (claudeSessionId, cwd) => {
+        // A built-in command such as `/compact` that starts the process runs without the hook
+        // that checks the folder; its turn is dropped all the same.
+        if (session.kind === 'executor') inFolder(cwd)
         this.store.updateSession(session.id, {
           claude_session_id: claudeSessionId,
         })
         this.store.kvDelete(forkKey(session.id))
+        this.retried.delete(session.id)
       },
       onTurnEnd: outcome => this.finishTurn(session.id, outcome),
       onClosed: () => {
@@ -466,32 +665,91 @@ export class Sessions {
     return live
   }
 
+  /**
+   * Takes a process out of its session before it exits: the next input starts a new one. Returns
+   * the inputs it was given and has not taken yet.
+   */
+  private letGo(sessionId: string, live: LiveSession): TurnInput[] {
+    this.live.delete(sessionId)
+    this.aborts.delete(sessionId)
+    return live.release()
+  }
+
   private async finishTurn(
     sessionId: string,
-    outcome: TurnOutcome,
+    ended: TurnOutcome,
   ): Promise<void> {
     const session = this.store.getSession(sessionId)
     if (!session) return
+    // Claude Code stays in the folder it started in: the next turn starts a new process,
+    // checked again. The process that started elsewhere has written where it started into the
+    // conversation it took up, so the next one branches off before that, at the last answer.
+    const elsewhere = this.startedElsewhere.has(sessionId)
+    if (elsewhere) {
+      this.restartAfterTurn.add(sessionId)
+      const resumed = this.startedElsewhere.get(sessionId)
+      const answer = this.store.kvGet<{ resume: string; at: string }>(
+        answerKey(sessionId),
+      )
+      const branch = resumed?.fork
+        ? resumed.at && { resume: resumed.claudeSessionId, at: resumed.at }
+        : resumed && answer
+      this.store.updateSession(sessionId, { claude_session_id: null })
+      if (branch) this.store.kvSet(forkKey(sessionId), branch)
+      else {
+        this.store.kvDelete(forkKey(sessionId))
+        // With nothing to branch off at, the next process starts over and says so.
+        if (resumed) this.store.kvSet(lostKey(sessionId), true)
+      }
+    } else if (session.kind === 'executor' && ended.ok) {
+      if (ended.claudeUuid && session.claude_session_id)
+        this.store.kvSet(answerKey(sessionId), {
+          resume: session.claude_session_id,
+          at: ended.claudeUuid,
+        })
+      // A turn without an answer of its own, such as `/compact` or `/clear`, leaves no place
+      // to branch off at: Claude Code cannot branch off before a compaction.
+      else this.store.kvDelete(answerKey(sessionId))
+    }
+    const outcome: TurnOutcome = elsewhere
+      ? { ...ended, ok: false, text: STARTED_ELSEWHERE }
+      : ended
+    // A process can report its session before it has taken the input. If that turn was stopped
+    // before an answer, the next turn still needs the notice, even in the same process.
+    if (
+      !elsewhere &&
+      outcome.historyNotice &&
+      (outcome.ok || outcome.claudeUuid !== null)
+    )
+      this.store.kvDelete(lostKey(sessionId))
 
-    // The transcript this session pointed at is gone: start over once with the same inputs.
+    // The conversation this session pointed at cannot be taken up: its transcript was deleted,
+    // or Claude Code cannot branch off where the fork key says. Start over once with the same
+    // inputs, in a new process: the failing one is still on its way out.
+    const pointed =
+      session.claude_session_id !== null ||
+      this.store.kvGet(forkKey(sessionId)) !== undefined
     if (
       outcome.neverStarted &&
-      session.claude_session_id &&
+      NOT_FOUND.test(outcome.text) &&
+      !elsewhere &&
+      pointed &&
+      !this.stopping &&
       !this.retried.has(sessionId)
     ) {
       this.retried.add(sessionId)
+      const failing = this.live.get(sessionId)
+      const left = failing ? this.letGo(sessionId, failing) : []
       this.store.updateSession(sessionId, {
         claude_session_id: null,
         status: 'idle',
       })
-      const fresh = this.store.getSession(sessionId)
-      for (const input of outcome.inputs) {
-        if (fresh) {
-          this.dispatch(fresh, {
-            ...input,
-            text: `[The earlier history of this session is unavailable: its transcript was deleted.]\n\n${input.text}`,
-          })
-        }
+      this.store.kvDelete(forkKey(sessionId))
+      this.store.kvDelete(answerKey(sessionId))
+      this.store.kvSet(lostKey(sessionId), true)
+      for (const input of [...outcome.inputs, ...left]) {
+        const fresh = this.store.getSession(sessionId)
+        if (fresh) this.dispatch(fresh, input)
       }
       return
     }
@@ -640,15 +898,13 @@ export class Sessions {
     const verdict =
       session.kind === 'assistant'
         ? classifyAssistantCall(toolName, input)
-        : classifyExecutorCall(
-            toolName,
-            input,
-            this.config.executor.sandbox,
-            session.cwd,
-          )
+        : classifyExecutorCall(toolName, input, this.config.executor.sandbox)
     if (verdict === 'allow') return { behavior: 'allow', updatedInput: input }
     const target =
-      this.target(session) ?? (await this.backgroundTarget(this.primaryChat))
+      this.target(session) ??
+      (await this.backgroundTarget(
+        this.realmOf(session).config.telegram.primaryUserId,
+      ))
     const header =
       session.chat_id === null
         ? `${t('approval.background', { title: session.title })}\n`
@@ -672,17 +928,190 @@ export class Sessions {
 
   // --- Sessions for projects and tasks ----------------------------------------------------
 
-  private projectOrThrow(slug: string): ProjectCard {
-    const card = this.projects.get(slug)
+  /**
+   * The clone the first process of an executor session waits for: the project has a repository,
+   * and the session works in the project folder, which holds nothing yet.
+   */
+  private pendingClone(session: SessionRow): Promise<void> | undefined {
+    if (session.kind !== 'executor' || !session.project) return undefined
+    const realm = this.realmOf(session)
+    const card = realm.projects.get(session.project)
+    if (!card?.repo) return undefined
+    const dir = this.projectDir(realm, card)
+    if (dir !== session.cwd || !awaitsClone(dir)) return undefined
+    return this.cloneOnce(realm.config, card.repo, dir)
+  }
+
+  /** Clones the repository of a project whose folder holds nothing yet, one clone per folder at a time. */
+  private async cloneOnce(
+    config: Config,
+    repo: string,
+    dir: string,
+  ): Promise<void> {
+    const running = this.clones.get(dir)
+    if (running) return running
+    if (!awaitsClone(dir)) return
+    const clone = cloneProject(config, repo, dir)
+      .catch((error: unknown) => {
+        throw new SessionError(
+          `Cannot clone ${repo} into ${dir}: ${clip(error instanceof Error ? error.message : String(error), 500)}`,
+        )
+      })
+      .finally(() => this.clones.delete(dir))
+    this.clones.set(dir, clone)
+    return clone
+  }
+
+  private projectOrThrow(realm: Realm, slug: string): ProjectCard {
+    const card = realm.projects.get(slug)
     if (!card) throw new SessionError(`Project "${slug}" not found`)
     return card
   }
 
-  /** Starts an executor session in a project folder, in a new thread unless `background` is set. */
+  /**
+   * The file at `path` when an agent of the session may read it: where it leads and its bytes,
+   * else undefined. The gateway reads files on its behalf outside the sandbox, so it keeps to
+   * what the sandbox and the deny rules close to the agent, and to regular files: `/dev` holds
+   * the gateway's own open files under other names, and a pipe would never end. The bytes come
+   * from the one open that was checked: an agent can swap a folder on the path for a link at any
+   * moment, and a path read again later would lead there.
+   */
+  readable(
+    session: SessionRow,
+    path: string,
+  ): { path: string; bytes: Buffer } | undefined {
+    const closed = [
+      ...closedPaths(this.realmOf(session).config, session.kind),
+      PROCESSES,
+      DEVICES,
+    ]
+    let fd: number | undefined
+    let size: number
+    // Links are followed only outside the closed folders: what lies in them, in another realm
+    // too, makes no difference to the answer.
+    const target = realOutside(path, closed)
+    if (target === undefined) return undefined
+    try {
+      fd = openSync(
+        target,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+      )
+      const at = openedAt(fd)
+      const stat = fstatSync(fd)
+      if ((at !== undefined && at !== target) || !stat.isFile())
+        return undefined
+      size = stat.size
+      if (size <= SEND_LIMIT) {
+        const bytes = Buffer.alloc(size)
+        let read = 0
+        while (read < size) {
+          const got = readSync(fd, bytes, read, size - read, read)
+          if (got === 0) break
+          read += got
+        }
+        return { path: target, bytes: bytes.subarray(0, read) }
+      }
+    } catch {
+      return undefined
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+    throw new SessionError(
+      `${target} is larger than 50 MB, the most Telegram takes from a bot`,
+    )
+  }
+
+  /**
+   * The folder an executor of the realm may work in, links followed. A session writes to its
+   * working directory whatever else is closed to it, so a folder that holds or lies in a path
+   * closed to the executor is refused, and so is the inbox, which the gateway fills. So is the
+   * code of the instance, whose plugins give hooks to every agent, the folders the gateway runs
+   * programs from, and the home of the executor user, whose files (`.npmrc`, packages of the
+   * user) the executors of every realm load. A
+   * project lies in the workspace of its realm when there is more than one realm: the rest of
+   * the server, the folder of all realms included, is shared with the other realms.
+   */
+  private projectDir(
+    realm: Realm,
+    card: Pick<ProjectCard, 'slug' | 'dir'>,
+  ): string {
+    const { config } = realm
+    const refuse = (why: string) =>
+      new SessionError(`The folder of project "${card.slug}" ${why}`)
+    let dir: string
+    try {
+      // With other realms, the workspace of the main realm is all that is closed to them. The
+      // links of the path are followed only as far as the workspace: what lies outside it, in
+      // another realm too, makes no difference to the answer.
+      if (realm !== this.realms.main || this.realms.all.length > 1) {
+        const inside = realWithin(card.dir, config.paths.workspace)
+        if (inside === undefined)
+          throw refuse(
+            'lies outside the workspace of its realm or cannot be followed',
+          )
+        dir = inside
+      } else dir = real(card.dir)
+      if (overlaps(dir, closedPaths(config, 'executor')))
+        throw refuse(LEADS_ELSEWHERE)
+      const inbox = config.paths.inbox
+      const base = inboxRoot(config.paths)
+      const target = base === undefined ? undefined : realWithin(inbox, base)
+      const project = foldName(dir)
+      if (
+        [inbox, target].some(path => {
+          if (path === undefined) return false
+          const entry = foldName(path)
+          return within(project, entry) || within(entry, project)
+        })
+      )
+        throw refuse('holds or lies in the inbox')
+      if (overlaps(dir, config.paths.code))
+        throw refuse('holds or lies in the code of the instance')
+      const programs = programPlaces(config)
+      const unknown = programs.unknown[0]
+      if (unknown !== undefined)
+        throw refuse(
+          `cannot be checked: the gateway cannot tell where the settings of its programs lead (${unknown})`,
+        )
+      const program = programPlaceOf(dir, programs)
+      if (program !== undefined)
+        throw refuse(
+          `holds or lies in ${program}, a place the gateway runs programs from or takes their settings from`,
+        )
+      // Without a separate executor user its home is the owner's own, where projects usually lie.
+      const home = executorHome(config)
+      if (
+        config.executor.user
+          ? overlaps(dir, [home])
+          : within(closedReal(home), dir)
+      )
+        throw refuse('holds or lies in the home folder of the executor user')
+    } catch (error) {
+      if (error instanceof SessionError) throw error
+      throw refuse(whyUnfollowed(card.dir, error))
+    }
+    return dir
+  }
+
+  /**
+   * Starts an executor session in a project folder, in a new thread unless `background` is set.
+   * The session belongs to the realm of its parent or of its chat, and to the main realm when
+   * it has neither.
+   */
   async startExecutor(input: StartExecutorInput): Promise<SessionRow> {
-    const card = this.projectOrThrow(input.project)
-    this.projects.ensureDir(card.dir)
-    const chatId = input.chatId ?? input.parent?.chat_id ?? this.primaryChat
+    const realm = input.parent
+      ? this.realmOf(input.parent)
+      : input.chatId === undefined
+        ? this.realms.main
+        : this.realmOfChat(input.chatId)
+    const card = this.projectOrThrow(realm, input.project)
+    const cwd = this.projectDir(realm, card)
+    realm.projects.ensureDir(cwd)
+    if (card.repo) await this.cloneOnce(realm.config, card.repo, cwd)
+    const chatId =
+      input.chatId ??
+      input.parent?.chat_id ??
+      realm.config.telegram.primaryUserId
     const title = clip(input.title, TITLE_LIMIT) || t('session.untitled')
     const threadTitle = `${card.slug} · ${title}`
     const threadId = input.background
@@ -690,8 +1119,9 @@ export class Sessions {
       : await this.transport.createThread(chatId, threadTitle)
     const session = this.store.createSession({
       kind: 'executor',
+      realm: realm.key,
       project: card.slug,
-      cwd: card.dir,
+      cwd,
       title: threadTitle,
       chatId: input.background ? null : chatId,
       threadId: threadId ?? null,
@@ -716,7 +1146,10 @@ export class Sessions {
     return session
   }
 
-  /** Starts an assistant-profile session without a chat, for a task that needs personal tools. */
+  /**
+   * Starts an assistant-profile session without a chat, for a task that needs personal tools.
+   * Tasks come from the tracker, which is connected to the main realm.
+   */
   startBackgroundAssistant(input: {
     title: string
     brief: string
@@ -727,7 +1160,7 @@ export class Sessions {
   }): SessionRow {
     const session = this.store.createSession({
       kind: 'assistant',
-      cwd: this.home.dir,
+      cwd: this.realms.main.home.dir,
       title: clip(input.title, TITLE_LIMIT),
       taskId: input.taskId ?? null,
       linearSessionId: input.linearSessionId ?? null,
@@ -738,20 +1171,29 @@ export class Sessions {
     return session
   }
 
-  /** The pinned thread named after the project, where the owner talks to the project directly. */
+  /**
+   * The pinned thread named after the project, where the owner talks to the project directly.
+   * It opens in the chat of the session that asked for it, or in the primary chat of its realm.
+   */
   async ensureProjectThread(
     card: ProjectCard,
-    chatId: number = this.primaryChat,
+    asker: SessionRow,
   ): Promise<SessionRow | undefined> {
+    const realm = this.realmOf(asker)
+    const chatId = asker.chat_id ?? realm.config.telegram.primaryUserId
     const existing = this.store.findProjectMainSession(card.slug, chatId)
     if (existing) return existing
-    const threadId = await this.transport.createThread(chatId, card.title)
+    const cwd = this.projectDir(realm, card)
+    // The title of a session goes into every prompt of the realm; a card's title has no limit.
+    const title = clip(card.title, TITLE_LIMIT)
+    const threadId = await this.transport.createThread(chatId, title)
     if (threadId === undefined) return undefined
     return this.store.createSession({
       kind: 'executor',
+      realm: realm.key,
       project: card.slug,
-      cwd: card.dir,
-      title: card.title,
+      cwd,
+      title,
       chatId,
       threadId,
       pinned: true,
@@ -760,11 +1202,30 @@ export class Sessions {
     })
   }
 
+  /** The session with its folder checked and followed to where it leads. */
+  private inCheckedFolder(realm: Realm, session: SessionRow): SessionRow {
+    const cwd = this.projectDir(realm, {
+      slug: session.project ?? '?',
+      // A folder stored before cards were read as one spelling may end in a slash.
+      dir: folderPath(session.cwd),
+    })
+    if (cwd === session.cwd) return session
+    this.store.updateSession(session.id, { cwd })
+    return { ...session, cwd }
+  }
+
   /** Follows a project rename: sessions point at the new folder, the main thread gets the new title. */
-  async projectRenamed(oldSlug: string, card: ProjectCard): Promise<void> {
-    this.store.renameProject(oldSlug, card.slug, card.dir)
+  async projectRenamed(
+    realm: string,
+    oldSlug: string,
+    card: ProjectCard,
+  ): Promise<void> {
+    const own = this.realms.get(realm)
+    if (!own) throw new SessionError(`Realm "${realm}" is not configured`)
+    const dir = this.projectDir(own, card)
+    this.store.renameProject(realm, oldSlug, card.slug, dir)
     const sessions = this.store
-      .listSessions()
+      .listSessions(realm)
       .filter(candidate => candidate.project === card.slug)
     for (const session of sessions) this.live.get(session.id)?.close()
     await Promise.all(
@@ -774,12 +1235,12 @@ export class Sessions {
     )
   }
 
-  /** Gives a session without a chat its own thread, so the owner can read the result and answer. */
-  async attachThread(
-    session: SessionRow,
-    title: string,
-    chatId: number = this.primaryChat,
-  ): Promise<ChatTarget> {
+  /**
+   * Gives a session without a chat its own thread in the primary chat of its realm, so the
+   * owner can read the result and answer.
+   */
+  async attachThread(session: SessionRow, title: string): Promise<ChatTarget> {
+    const chatId = this.realmOf(session).config.telegram.primaryUserId
     const threadId = await this.transport.createThread(
       chatId,
       clip(title, TITLE_LIMIT),
@@ -795,12 +1256,16 @@ export class Sessions {
   async backgroundTarget(chatId: number): Promise<ChatTarget> {
     const known = this.store.kvGet<string>(backgroundKey(chatId))
     const session = known ? this.store.getSession(known) : undefined
-    if (session) return { chatId, threadId: session.thread_id }
+    // A session that has left the chat is not its background thread any more.
+    if (session?.chat_id === chatId)
+      return { chatId, threadId: session.thread_id }
+    const realm = this.realmOfChat(chatId)
     const title = t('session.background')
     const threadId = await this.transport.createThread(chatId, title)
     const created = this.store.createSession({
       kind: 'assistant',
-      cwd: this.home.dir,
+      realm: realm.key,
+      cwd: realm.home.dir,
       title,
       chatId,
       threadId: threadId ?? null,
@@ -810,14 +1275,17 @@ export class Sessions {
     return { chatId, threadId: threadId ?? null }
   }
 
-  /** A message from the gateway itself to the owner, in the background thread. */
+  /**
+   * A message from the gateway itself, in the background thread of the account that
+   * administers the instance: the primary account of the main realm.
+   */
   async notify(
     markdown: string,
     options: { silent?: boolean } = {},
   ): Promise<void> {
     try {
       await this.transport.send(
-        await this.backgroundTarget(this.primaryChat),
+        await this.backgroundTarget(this.config.telegram.primaryUserId),
         markdown,
         { silent: options.silent },
       )
@@ -828,8 +1296,9 @@ export class Sessions {
 
   // --- Management -------------------------------------------------------------------------
 
-  list(): SessionRow[] {
-    return this.store.listSessions()
+  /** Open sessions of a realm, most recently active first. */
+  list(realm: string): SessionRow[] {
+    return this.store.listSessions(realm)
   }
 
   /** What a session is busy with: the live state the stored row does not show. */
@@ -841,7 +1310,8 @@ export class Sessions {
       running: isRunning(session),
       queued: queuedIds.has(session.id),
       awaitingApproval: this.asking.has(session.id),
-      deploying: this.store.kvGet<string>(DEPLOY_ORIGIN_KEY) === session.id,
+      deploying:
+        this.store.kvGet<string>(deployKey(session.realm)) === session.id,
       busyChildren: this.store
         .listSessions()
         .filter(
@@ -852,11 +1322,11 @@ export class Sessions {
     }
   }
 
-  /** Finds a session by its id or by the short id shown to the model. */
-  resolve(ref: string): SessionRow {
+  /** Finds a session of a realm by its id or by the short id shown to the model. */
+  resolve(ref: string, realm: string): SessionRow {
     const needle = ref.trim().toLowerCase()
     const matches = this.store
-      .listSessions()
+      .listSessions(realm)
       .filter(
         session =>
           session.id === needle ||
@@ -902,10 +1372,10 @@ export class Sessions {
 
   async sendFile(
     target: ChatTarget,
-    path: string,
+    file: OutgoingFile,
     caption?: string,
   ): Promise<void> {
-    await this.transport.sendFile(target, path, caption)
+    await this.transport.sendFile(target, file, caption)
   }
 
   /** Sends a message of the gateway itself into a chat or thread. */
@@ -936,6 +1406,7 @@ export class Sessions {
 
   /** Deletes a session: its process, its thread with all messages and, for the assistant, its transcript. */
   async remove(session: SessionRow): Promise<void> {
+    this.awaitingClone.delete(session.id)
     this.aborts.get(session.id)?.abort()
     this.live.get(session.id)?.close()
     this.live.delete(session.id)
@@ -943,6 +1414,8 @@ export class Sessions {
     this.statuses.delete(session.id)
     this.asking.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
+    this.store.kvDelete(answerKey(session.id))
+    this.store.kvDelete(lostKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
       await this.transport
         .deleteThread(session.chat_id, session.thread_id)
@@ -950,12 +1423,13 @@ export class Sessions {
           log.warn('thread delete failed', { session: session.id, error })
         })
     }
-    if (session.kind === 'assistant' && session.claude_session_id) {
+    const realm = this.realms.get(session.realm)
+    if (realm && session.kind === 'assistant' && session.claude_session_id) {
       // Executor transcripts belong to another unix user and expire through Claude Code's own cleanup.
       const folder = session.cwd.replace(/[^a-zA-Z0-9]/g, '-')
       rmSync(
         join(
-          this.config.paths.assistantConfig,
+          realm.config.paths.assistantConfig,
           'projects',
           folder,
           `${session.claude_session_id}.jsonl`,
@@ -982,20 +1456,33 @@ export class Sessions {
 
   /** Remembers the session that asked for a deploy: the deploy of the gateway itself ends its process. */
   noteDeployStarted(sessionId: string): void {
-    this.store.kvSet(DEPLOY_ORIGIN_KEY, sessionId)
+    const session = this.store.getSession(sessionId)
+    if (session) this.store.kvSet(deployKey(session.realm), sessionId)
   }
 
-  noteDeployFinished(): void {
-    this.store.kvDelete(DEPLOY_ORIGIN_KEY)
+  /** The deploy that `sessionId` asked for ended without restarting the gateway. */
+  noteDeployFinished(sessionId: string): void {
+    const session = this.store.getSession(sessionId)
+    if (!session) return
+    const key = deployKey(session.realm)
+    if (this.store.kvGet<string>(key) === sessionId) this.store.kvDelete(key)
+  }
+
+  /** After a restart no deploy of the old process reports back any more. */
+  forgetDeploys(): void {
+    for (const realm of this.realms.all)
+      this.store.kvDelete(deployKey(realm.key))
   }
 
   /**
    * After a restart caused by a deploy: hands the outcome to the session that asked for it,
    * so that the conversation gets its ending. Returns false when there is no such session.
+   * Only the main realm administers the instance, so only its deploys hear of the update.
    */
   reportRestart(outcome: string): boolean {
-    const sessionId = this.store.kvGet<string>(DEPLOY_ORIGIN_KEY)
-    this.store.kvDelete(DEPLOY_ORIGIN_KEY)
+    const key = deployKey(MAIN_REALM)
+    const sessionId = this.store.kvGet<string>(key)
+    this.store.kvDelete(key)
     const session = sessionId ? this.store.getSession(sessionId) : undefined
     if (typeof session?.chat_id !== 'number') return false
     this.dispatch(session, {
@@ -1037,13 +1524,22 @@ export class Sessions {
       await this.transport.send(reply, t('new.notProject'))
       return
     }
-    const session = await this.startExecutor({
-      project: current.project,
-      brief: text,
-      title: text || t('session.new'),
-      origin: 'owner',
-      chatId: message.chatId,
-    })
+    let session: SessionRow
+    try {
+      session = await this.startExecutor({
+        project: current.project,
+        brief: text,
+        title: text || t('session.new'),
+        origin: 'owner',
+        chatId: message.chatId,
+      })
+    } catch (error) {
+      await this.transport.send(
+        reply,
+        t('session.startFailed', { reason: reasonOf(error) }),
+      )
+      return
+    }
     const target = this.target(session)
     if (target && !text) {
       await this.transport.send(
@@ -1087,6 +1583,7 @@ export class Sessions {
     const threadId = await this.transport.createThread(message.chatId, title)
     const session = this.store.createSession({
       kind: source.kind,
+      realm: source.realm,
       project: source.project,
       cwd: source.cwd,
       title,
@@ -1116,11 +1613,12 @@ export class Sessions {
 
   /** List of sessions of a chat with links to their threads. */
   describe(chatId: number): string {
+    const realm = this.realmOfChat(chatId)
     const sessions = this.store
-      .listSessions()
+      .listSessions(realm.key)
       .filter(session => session.chat_id === chatId)
     if (sessions.length === 0) return t('sessions.none')
-    const timezone = this.config.owner.timezone
+    const timezone = realm.config.owner.timezone
     const lines = sessions.map(session => {
       const link =
         session.thread_id !== null
@@ -1148,7 +1646,7 @@ export class Sessions {
       return `- ${name} — ${scope}, ${state}, ${fate}`
     })
     const headless = this.store
-      .listSessions()
+      .listSessions(realm.key)
       .filter(session => session.chat_id === null).length
     if (headless > 0) {
       lines.push(`\n${t('sessions.headless', { count: headless })}`)
@@ -1156,13 +1654,17 @@ export class Sessions {
     return `**${t('sessions.title')}**\n\n${lines.join('\n')}`
   }
 
-  /** What is running and how much of the subscription is used. */
-  status(): string {
+  /**
+   * What is running in the realm of a chat and how much of the subscription is used. The
+   * subscription and the queue of executors are shared by all realms.
+   */
+  status(chatId: number): string {
+    const realm = this.realmOfChat(chatId)
     const running = this.store
-      .listSessions()
+      .listSessions(realm.key)
       .filter(session => session.status === 'running')
     const limits = this.limits.current()
-    const timezone = this.config.owner.timezone
+    const timezone = realm.config.owner.timezone
     const window = (label: string, value: typeof limits.fiveHour) => {
       if (!value) return `- ${t('limits.unknown', { label })}`
       const percent = Math.round(value.utilization)

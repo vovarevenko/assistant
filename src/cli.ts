@@ -1,16 +1,28 @@
-import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { execFile } from 'node:child_process'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 
 import { Bot } from 'grammy'
 
 import { launcherPath } from './agent/options.ts'
 import { probe } from './agent/probe.ts'
-import { type Config, ConfigError, loadConfig } from './config.ts'
+import { executorHome } from './agent/settings.ts'
+import { runAsUser } from './agent/spawn.ts'
+import { type Config, ConfigError, loadConfigs, MAIN_REALM } from './config.ts'
+import { realWithin } from './files.ts'
+import { gitEnvironment } from './home.ts'
 import { LinearApi } from './linear/api.ts'
 import { LinearAuth } from './linear/auth.ts'
-import { Store } from './store.ts'
+import { folderPath, Projects } from './projects.ts'
+import { readSessions, Store } from './store.ts'
 import { selectLanguage } from './texts.ts'
 
 const exec = promisify(execFile)
@@ -33,23 +45,7 @@ function runAsExecutor(
   user: string,
   command: string[],
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      'sudo',
-      ['-n', '-u', user, '--', launcherPath(config), ...command],
-      { stdio: ['pipe', 'pipe', 'pipe'] },
-    )
-    let output = ''
-    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()))
-    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()))
-    child.on('error', reject)
-    child.on('exit', code => {
-      if (code === 0) resolve(output.trim())
-      else reject(new Error(output.trim() || `exit code ${String(code)}`))
-    })
-    // The launcher reads the environment from the first line of stdin; an empty line means none.
-    child.stdin.end('\n')
-  })
+  return runAsUser(user, launcherPath(config), command)
 }
 
 /**
@@ -61,7 +57,7 @@ function executorMay(
   config: Config,
   user: string,
   path: string,
-  mode: 'R_OK' | 'W_OK',
+  mode: 'R_OK' | 'W_OK' | 'X_OK',
 ): Promise<boolean> {
   return runAsExecutor(config, user, [
     process.execPath,
@@ -74,7 +70,41 @@ function executorMay(
   )
 }
 
-function checks(config: Config): Check[] {
+/**
+ * The folder, or its nearest parent that is there. Before the first start some folders do not
+ * exist yet: then it is their parent that must be writable.
+ */
+function nearestExisting(dir: string): string {
+  let existing = dir
+  while (!existsSync(existing) && dirname(existing) !== existing)
+    existing = dirname(existing)
+  return existing
+}
+
+/** The setgid bit of a folder: what is made in it takes its group. */
+const SETGID = 0o2000
+
+/** Where an administrator keeps managed settings of Claude Code on this system. */
+const MANAGED_SETTINGS_DIR =
+  process.platform === 'darwin'
+    ? '/Library/Application Support/ClaudeCode'
+    : '/etc/claude-code'
+
+/** Files of managed settings of Claude Code: the main one and the additions in its folder. */
+function managedSettingsFiles(): string[] {
+  const drops = join(MANAGED_SETTINGS_DIR, 'managed-settings.d')
+  return [
+    join(MANAGED_SETTINGS_DIR, 'managed-settings.json'),
+    ...(existsSync(drops)
+      ? readdirSync(drops)
+          .filter(name => name.endsWith('.json'))
+          .map(name => join(drops, name))
+      : []),
+  ].filter(file => existsSync(file))
+}
+
+/** The checks of the instance. `configs` holds the configuration of every realm, the main one first. */
+function checks(config: Config, configs: Config[]): Check[] {
   const list: Check[] = [
     {
       name: 'Data folders are writable',
@@ -82,14 +112,13 @@ function checks(config: Config): Check[] {
       run: () => {
         for (const dir of [
           config.paths.state,
-          config.paths.home,
-          config.paths.workspace,
-          config.paths.inbox,
+          ...configs.flatMap(({ paths }) => [
+            paths.home,
+            paths.workspace,
+            paths.inbox,
+          ]),
         ]) {
-          // Before the first start some folders do not exist yet: then their parent must be writable.
-          let existing = dir
-          while (!existsSync(existing) && dirname(existing) !== existing)
-            existing = dirname(existing)
+          const existing = nearestExisting(dir)
           try {
             accessSync(existing, constants.W_OK)
           } catch {
@@ -178,25 +207,173 @@ function checks(config: Config): Check[] {
         name: "Executor cannot read the assistant's secrets",
         required: true,
         run: async () => {
-          const secret = join(config.rootDir, '.env')
-          if (await executorMay(config, executor, secret, 'R_OK'))
-            throw new Error(
-              `${secret} is readable by user ${executor}: fix its mode (chmod 600)`,
-            )
-          return ".env is out of the executor's reach"
+          const files = config.paths.secrets.filter(
+            path => path !== config.paths.state,
+          )
+          for (const secret of files) {
+            // oxlint-disable-next-line no-await-in-loop -- the first readable file ends the check
+            const readable = await executorMay(config, executor, secret, 'R_OK')
+            if (readable)
+              throw new Error(
+                `${secret} is readable by user ${executor}: fix its mode (chmod 600)`,
+              )
+          }
+          return `${files.map(file => basename(file)).join(', ')} out of the executor's reach`
         },
       },
       {
         name: 'Executor can write to the workspace',
         required: true,
         run: async () => {
-          const { workspace } = config.paths
-          if (!(await executorMay(config, executor, workspace, 'W_OK')))
-            throw new Error(`user ${executor} cannot write to ${workspace}`)
-          return workspace
+          const all = configs.map(({ paths }) => paths.workspace)
+          const workspaces = all.filter(workspace => existsSync(workspace))
+          await Promise.all(
+            workspaces.map(async workspace => {
+              if (!(await executorMay(config, executor, workspace, 'W_OK')))
+                throw new Error(`user ${executor} cannot write to ${workspace}`)
+            }),
+          )
+          // A workspace the gateway has yet to make takes the group of the folder above it when
+          // that folder is setgid: the executor must pass through it and share its group.
+          const later = all.filter(workspace => !existsSync(workspace))
+          const groups =
+            later.length > 0
+              ? (await runAsExecutor(config, executor, ['id', '-G'])).split(
+                  /\s+/,
+                )
+              : []
+          await Promise.all(
+            later.map(async workspace => {
+              const parent = nearestExisting(workspace)
+              const { gid, mode } = statSync(parent)
+              if (
+                !(await executorMay(config, executor, parent, 'X_OK')) ||
+                (mode & SETGID) === 0 ||
+                !groups.includes(String(gid))
+              )
+                throw new Error(
+                  `user ${executor} will not reach ${workspace}: ${parent} must be setgid, of a group of ${executor} and open to it, see REALMS_DIR in README.md`,
+                )
+            }),
+          )
+          return `${workspaces.join(', ')}${later.length > 0 ? `; ${String(later.length)} made at start` : ''}`
         },
       },
     )
+  }
+  if (executor) {
+    // The executor user has no git identity of its own on a server built by bootstrap.sh.
+    const anonymous = configs.filter(
+      own => !(own.executor.gitName && own.executor.gitEmail),
+    )
+    if (anonymous.length > 0)
+      list.push({
+        name: 'Executors have a commit author',
+        required: false,
+        run: async () => {
+          await runAsUser(
+            executor,
+            launcherPath(config),
+            ['git', 'config', '--global', '--get', 'user.email'],
+            { env: { HOME: executorHome(config) } },
+          ).catch(() => {
+            throw new Error(
+              `realms ${anonymous.map(own => own.realm).join(', ')}: set GIT_USER_NAME and GIT_USER_EMAIL, else commits of their executors fail`,
+            )
+          })
+          return `user ${executor} has one in its git settings`
+        },
+      })
+  }
+  const managed = managedSettingsFiles()
+  if (managed.length > 0)
+    list.push({
+      name: 'Managed settings of Claude Code keep the hook ban of the gateway',
+      required: true,
+      run: () => {
+        const replacing = managed.filter(file => {
+          try {
+            const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+            return !(
+              typeof parsed === 'object' &&
+              parsed !== null &&
+              'parentSettingsBehavior' in parsed &&
+              parsed.parentSettingsBehavior === 'merge'
+            )
+          } catch {
+            return true
+          }
+        })
+        if (replacing.length > 0)
+          throw new Error(
+            `${replacing.join(', ')} replace the managed settings of the gateway: add "parentSettingsBehavior": "merge" to each`,
+          )
+        return managed.join(', ')
+      },
+    })
+  // The gateway clones a home repository at its start and does not start while it cannot.
+  const toClone = configs.filter(
+    own => own.home.repo && !existsSync(join(own.paths.home, '.git')),
+  )
+  if (toClone.length > 0) {
+    list.push({
+      name: 'Home repositories can be cloned',
+      required: true,
+      run: async () => {
+        await Promise.all(
+          toClone.map(async own =>
+            exec('git', ['ls-remote', '--heads', own.home.repo ?? ''], {
+              env: gitEnvironment(own),
+              timeout: 60_000,
+            }).catch((error: unknown) => {
+              throw new Error(
+                `realm ${own.realm}: ${error instanceof Error ? error.message : String(error)}`,
+              )
+            }),
+          ),
+        )
+        return toClone.map(own => own.realm).join(', ')
+      },
+    })
+  }
+  // A file next to `.env` that is not a realm file stops the configuration before any check.
+  if (configs.length > 1) {
+    list.push({
+      name: 'Realms',
+      required: false,
+      run: () =>
+        configs
+          .map(
+            own =>
+              `${own.realm} (accounts: ${String(own.telegram.allowedUserIds.length)}, home ${own.paths.home})`,
+          )
+          .join('; '),
+    })
+    list.push({
+      name: 'Projects of the main realm lie in its workspace',
+      required: false,
+      run: () => {
+        // With other realms only the workspace of the main realm is closed to them. The rule is
+        // the one an executor start applies: no name on the way leaves the workspace.
+        const outside = (dir: string): boolean =>
+          realWithin(folderPath(dir), config.paths.workspace) === undefined
+        const found = new Projects(config)
+          .list()
+          .filter(card => outside(card.dir))
+          .map(card => `${card.slug} (${card.dir})`)
+        // A session remembers its folder after the card was moved on.
+        const db = join(config.paths.state, 'assistant.db')
+        if (existsSync(db))
+          for (const session of readSessions(db, MAIN_REALM))
+            if (session.kind === 'executor' && outside(session.cwd))
+              found.push(`session ${session.title} (${session.cwd})`)
+        if (found.length > 0)
+          throw new Error(
+            `${[...new Set(found)].join(', ')}: the other realms read these folders and executors no longer start there; move them into ${config.paths.workspace} and delete the sessions with /delete`,
+          )
+        return config.paths.workspace
+      },
+    })
   }
   if (config.linear) {
     list.push({
@@ -225,9 +402,9 @@ function checks(config: Config): Check[] {
   return list
 }
 
-async function doctor(config: Config): Promise<number> {
+async function doctor(config: Config, configs: Config[]): Promise<number> {
   let failed = 0
-  for (const check of checks(config)) {
+  for (const check of checks(config, configs)) {
     try {
       // oxlint-disable-next-line no-await-in-loop -- each result is printed as soon as its check ends
       console.log(`✓ ${check.name}: ${await check.run()}`)
@@ -251,11 +428,13 @@ async function main(): Promise<number> {
     console.log('Usage: node src/cli.ts <doctor | linear-url>')
     return 2
   }
-  const config = loadConfig()
+  const configs = loadConfigs()
+  // The settings of the instance are those of the main realm, which comes first.
+  const [config] = configs
   selectLanguage(config.rootDir, config.assistant.language)
   switch (command) {
     case 'doctor':
-      return doctor(config)
+      return doctor(config, configs)
     case 'linear-url': {
       if (!config.linear)
         throw new ConfigError(

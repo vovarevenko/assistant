@@ -14,6 +14,8 @@
 | Задачи и расписание                                                                  | Linear                    | сам сервис; у шлюза только кэш                                                   |
 | События календаря и прочие данные подключённых инструментов                          | сами сервисы              | сами сервисы                                                                     |
 
+У дополнительного [контура](../README.md#контуры) `N` домашний репозиторий лежит в `/var/lib/assistant/realms/N/home` и пушится в его `HOME_REPO`, а проекты — в `/srv/realms/N/workspace`.
+
 ## Что нужно бэкапить
 
 | Данные                            | Где живут                                       | Зачем нужны при восстановлении                                                             |
@@ -24,6 +26,8 @@
 | Расшифровки сессий исполнителей   | `/home/executor/.claude/projects/`              | продолжение и ветки открытых сессий в проектах                                             |
 | Файлы проектов, которых нет в git | `/srv/workspace/`                               | книги, медиа, входящие (`inbox/`), а также работа, которую по какой-то причине не запушили |
 | Домашний репозиторий              | `/var/lib/assistant/home`                       | вторая копия; единственная, если `HOME_REPO` не задан                                      |
+| Настройки контуров                | `/opt/assistant/.env.<номер>`                   | аккаунты и токены дополнительных контуров                                                  |
+| Данные контуров                   | `/var/lib/assistant/realms/`, `/srv/realms/`    | то же, что выше, для каждого дополнительного контура                                       |
 
 Без базы состояния и расшифровок экземпляр всё равно поднимется: задачи вернутся из Linear, память — из домашнего репозитория. Потеряются только открытые сессии: их темы в Telegram останутся, но разговор в каждой начнётся заново.
 
@@ -35,14 +39,15 @@ sudo /opt/assistant/scripts/ctl backup /var/backups/assistant
 
 Скрипт `scripts/backup-export.sh` складывает всё из второй таблицы в указанный каталог (по умолчанию `/var/backups/assistant`):
 
-| В каталоге               | Что это                                                                                         |
-| ------------------------ | ----------------------------------------------------------------------------------------------- |
-| `env`                    | копия `.env`                                                                                    |
-| `assistant.db`           | согласованная копия базы, снятая средствами SQLite при работающем шлюзе                         |
-| `home/`                  | домашний репозиторий вместе с `.git`                                                            |
-| `transcripts-assistant/` | расшифровки сессий ассистента                                                                   |
-| `transcripts-executor/`  | расшифровки сессий исполнителей                                                                 |
-| `workspace/`             | папки проектов без того, что восстанавливается из репозитория (`node_modules`, каталоги сборки) |
+| В каталоге               | Что это                                                                                              |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `env`                    | копия `.env`                                                                                         |
+| `assistant.db`           | согласованная копия базы, снятая средствами SQLite при работающем шлюзе                              |
+| `home/`                  | домашний репозиторий вместе с `.git`                                                                 |
+| `transcripts-assistant/` | расшифровки сессий ассистента                                                                        |
+| `transcripts-executor/`  | расшифровки сессий исполнителей                                                                      |
+| `workspace/`             | папки проектов без того, что восстанавливается из репозитория (`node_modules`, каталоги сборки)      |
+| `realms/<номер>/`        | то же для дополнительного контура: `env`, `home/`, расшифровки и `workspace/`; база у контуров общая |
 
 Каталог содержит секреты и личные данные: права на него `0700`, а при отправке за пределы сервера его нужно шифровать.
 
@@ -62,6 +67,18 @@ sudo /opt/assistant/scripts/ctl backup /var/backups/assistant
    sudo chown -R executor:executor /home/executor/.claude
    sudo chown -R executor:workspace /srv/workspace
    ```
-4. Проверьте и запустите: `sudo /opt/assistant/scripts/ctl doctor`, затем `sudo /opt/assistant/scripts/ctl start`.
+4. Верните дополнительные контуры, если они были, тоже при остановленном шлюзе. Для каждого номера из `realms/`:
+   ```bash
+   n=2
+   sudo install -o assistant -g assistant -m 600 /var/backups/assistant/realms/$n/env /opt/assistant/.env.$n
+   sudo install -d -o assistant -g workspace -m 2775 /srv/realms/$n
+   sudo rsync -a --mkpath /var/backups/assistant/realms/$n/home/ /var/lib/assistant/realms/$n/home/
+   sudo rsync -a --mkpath /var/backups/assistant/realms/$n/transcripts-assistant/ /var/lib/assistant/realms/$n/claude-assistant/projects/
+   sudo rsync -a --mkpath /var/backups/assistant/realms/$n/transcripts-executor/ /srv/realms/$n/claude-executor/projects/
+   sudo rsync -a /var/backups/assistant/realms/$n/workspace/ /srv/realms/$n/workspace/
+   sudo chown -R assistant:assistant /var/lib/assistant/realms
+   sudo chown -R executor:workspace /srv/realms/$n/workspace /srv/realms/$n/claude-executor
+   ```
+5. Проверьте и запустите: `sudo /opt/assistant/scripts/ctl doctor`, затем `sudo /opt/assistant/scripts/ctl start`.
 
-Если бэкапа нет, шаг 3 пропускается: домашний репозиторий шлюз склонирует сам из `HOME_REPO`, проекты исполнители склонируют по адресам из карточек, а задачи придут из Linear.
+Если бэкапа нет, шаги 3 и 4 пропускаются: домашний репозиторий шлюз склонирует сам из `HOME_REPO`, проекты шлюз склонирует по адресам из карточек при первом запуске исполнителя в каждом из них, а задачи придут из Linear. Файлы контуров тогда заводятся заново.

@@ -5,7 +5,7 @@ import type { Config } from '../config.ts'
 import type { Connector } from '../connectors.ts'
 import type { HomeContext } from '../home.ts'
 import type { LimitsSnapshot, UsageWindow } from '../limits.ts'
-import type { ProjectCard } from '../projects.ts'
+import { type ProjectCard, shownTitle } from '../projects.ts'
 import type { SessionRow, TaskRow } from '../store.ts'
 import { formatZoned } from '../time.ts'
 
@@ -74,7 +74,7 @@ function sessionLine(session: SessionRow, now: number): string {
 
 function projectLine(project: ProjectCard): string {
   const repo = project.repo ? `, repository ${project.repo}` : ''
-  return `- ${project.slug} — "${project.title}" (${project.status}), folder ${project.dir}${repo}`
+  return `- ${project.slug} — "${shownTitle(project.title)}" (${project.status}), folder ${project.dir}${repo}`
 }
 
 function limitsLine(
@@ -186,7 +186,8 @@ export function executorPrompt(
   const { session, project, task } = input
   const siblings = input.siblings.filter(other => other.id !== session.id)
   const facts = lines([
-    `- Project: "${project.title}" (${project.slug}), folder ${project.dir}.`,
+    `- Project: "${shownTitle(project.title)}" (${project.slug}), folder ${project.dir}.`,
+    project.repo ? `- Repository of the project: ${project.repo}` : '',
     task
       ? `- Tracker task: ${task.identifier} "${task.title}" — ${task.url}`
       : '',

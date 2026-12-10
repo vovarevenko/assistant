@@ -28,13 +28,18 @@ export interface TurnOutcome {
   interrupted: boolean
   /** Final text of the turn. For a failed turn: the reason, never empty. */
   text: string
-  /** Uuid of the last assistant message: the point a fork of this turn starts from. */
+  /**
+   * Uuid of the last assistant message of this turn in the conversation the process ended in:
+   * the point a fork of this turn starts from. Null for a turn without one, such as `/compact`.
+   */
   claudeUuid: string | null
   durationMs: number
   /** The inputs this turn answered: usually one, more when messages arrived mid-turn. */
   inputs: TurnInput[]
   /** The process died before Claude Code reported a session: typically a transcript that no longer exists. */
   neverStarted: boolean
+  /** This turn's first input carried the notice that its earlier history is unavailable. */
+  historyNotice: boolean
 }
 
 export interface LiveSessionOptions {
@@ -47,7 +52,9 @@ export interface LiveSessionOptions {
   draftId: number
   /** Where drafts go right now; `undefined` for a session without a chat. */
   target(): ChatTarget | undefined
-  onClaudeSession(claudeSessionId: string): void
+  historyNotice(): string | undefined
+  /** Told of the conversation and the folder of each start Claude Code reports. */
+  onClaudeSession(claudeSessionId: string, cwd: string): void
   onTurnEnd(outcome: TurnOutcome): Promise<void>
   onClosed(): void
 }
@@ -141,10 +148,12 @@ export class LiveSession {
   private closed = false
   private started = false
   private interrupted = false
+  private historyNotice = false
   private turnStartedAt = 0
   private blockText = ''
   private lastText = ''
   private lastUuid: string | null = null
+  private claudeSessionId: string | null = null
 
   constructor(opts: LiveSessionOptions) {
     this.opts = opts
@@ -186,14 +195,30 @@ export class LiveSession {
     this.wake?.()
   }
 
+  /** Ends the input stream at once and returns the inputs the process has not taken yet. */
+  release(): TurnInput[] {
+    const left = this.queue.splice(0)
+    this.close()
+    return left
+  }
+
   private async *inputs(): AsyncGenerator<SDKUserMessage> {
     let next = await this.take()
     while (next) {
-      if (this.inflight.length === 0) this.beginTurn()
+      let notice: string | undefined
+      if (this.inflight.length === 0) {
+        this.beginTurn()
+        notice = this.opts.historyNotice()
+        this.historyNotice = notice !== undefined
+      }
       this.inflight.push(next)
       yield {
         type: 'user',
-        message: { role: 'user', content: next.text },
+        message: {
+          role: 'user',
+          content:
+            notice === undefined ? next.text : `${notice}\n\n${next.text}`,
+        },
         parent_tool_use_id: null,
       }
       // oxlint-disable-next-line no-await-in-loop -- inputs are handed over one by one, as they arrive
@@ -224,6 +249,7 @@ export class LiveSession {
     this.turnStartedAt = Date.now()
     this.blockText = ''
     this.lastText = ''
+    this.lastUuid = null
     const target = this.opts.target()
     if (!target) return
     this.draft = new DraftStream(body =>
@@ -258,7 +284,10 @@ export class LiveSession {
       case 'system':
         if (message.subtype === 'init') {
           this.started = true
-          this.opts.onClaudeSession(message.session_id)
+          // `/clear` goes on in a new conversation: an answer of the old one is no place in it.
+          if (message.session_id !== this.claudeSessionId) this.lastUuid = null
+          this.claudeSessionId = message.session_id
+          this.opts.onClaudeSession(message.session_id, message.cwd)
         }
         break
       case 'stream_event':
@@ -332,6 +361,7 @@ export class LiveSession {
       durationMs: Date.now() - this.turnStartedAt,
       inputs,
       neverStarted: !this.started,
+      historyNotice: this.historyNotice,
     }
     try {
       await this.opts.onTurnEnd(outcome)

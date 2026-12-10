@@ -3,10 +3,7 @@ import { test } from 'node:test'
 
 import type { ReactionType, Update } from 'grammy/types'
 
-import { Deployer } from '../src/deploy.ts'
-import { Home } from '../src/home.ts'
 import { Limits } from '../src/limits.ts'
-import { Projects } from '../src/projects.ts'
 import {
   baseEmoji,
   quoteExcerpt,
@@ -22,21 +19,20 @@ import {
   attachHandlers,
   createBot,
 } from '../src/telegram/bot.ts'
-import { FakeTransport, PRIMARY_ID, testConfig } from './helpers.ts'
+import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
 
 async function setup() {
   const config = testConfig()
   const store = new Store(':memory:')
-  const home = new Home(config)
+  const realms = testRealms(config)
+  const { home } = realms.main
   await home.ensure()
   const sessions = new Sessions({
     config,
     store,
     transport: new FakeTransport(),
     limits: new Limits(store),
-    home,
-    projects: new Projects(config),
-    connectors: [],
+    realms,
   })
   const session = store.createSession({
     kind: 'assistant',
@@ -64,7 +60,7 @@ async function setup() {
   sessions.dispatch = (target, input) => {
     dispatched.push({ session: target, input })
   }
-  return { config, store, sessions, session, dispatched }
+  return { realms, store, sessions, session, dispatched }
 }
 
 const on = (messageId: number, ...emoji: string[]): InboundReaction => ({
@@ -152,8 +148,8 @@ test('only reactions just added count, and a custom emoji counts as its base emo
   assert.deepEqual(addedReactions([thumb], [thumb, custom]), [custom])
   assert.deepEqual(addedReactions([thumb, custom], [thumb]), [])
 
-  const { config, store } = await setup()
-  const bot = createBot({ config, store })
+  const { realms, store } = await setup()
+  const bot = createBot({ realms, store })
   bot.botInfo = {
     id: 1,
     is_bot: true,
@@ -178,10 +174,7 @@ test('only reactions just added count, and a custom emoji counts as its base emo
       return true
     },
   } as unknown as Sessions
-  attachHandlers(bot, config, sessions, {
-    projects: new Projects(config),
-    deployer: new Deployer(config),
-  })
+  attachHandlers(bot, realms, sessions)
 
   await bot.handleUpdate(reactionUpdate([], [custom], 1))
   await bot.handleUpdate(reactionUpdate([custom], [], 2))
@@ -194,8 +187,8 @@ test('only reactions just added count, and a custom emoji counts as its base emo
 })
 
 test('a reaction from an unknown account never reaches the handlers', async () => {
-  const { config, store } = await setup()
-  const bot = createBot({ config, store })
+  const { realms, store } = await setup()
+  const bot = createBot({ realms, store })
   bot.botInfo = {
     id: 1,
     is_bot: true,

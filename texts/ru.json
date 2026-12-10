@@ -46,6 +46,7 @@
   "deploy.busy": "Выкладка проекта {project} уже идёт.",
   "deploy.running": "Выкладка проекта {project} ещё идёт, журнал: {log}",
   "deploy.done": "Выкладка проекта {project} завершена.",
+  "deploy.refused": "Ошибка выкладки проекта {project} — {reason}",
   "deploy.failed": "Выкладка проекта {project} завершилась с кодом {code}.",
   "cleanup.notAssistant": "Чистку сессий делает ассистент: отправьте `/cleanup` в общей ленте или в теме ассистента.",
 

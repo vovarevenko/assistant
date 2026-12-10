@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
 import {
   closeSync,
   existsSync,
@@ -8,7 +8,16 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 
-import type { Config } from './config.ts'
+import { spawnIn } from './agent/spawn.ts'
+import { type Config, MAIN_REALM } from './config.ts'
+import {
+  isMissing,
+  LEADS_ELSEWHERE,
+  overlaps,
+  plain,
+  realOutside,
+  whyUnfollowed,
+} from './files.ts'
 import type { ProjectCard } from './projects.ts'
 import type { Sessions } from './sessions/service.ts'
 
@@ -22,6 +31,33 @@ export interface DeployResult {
   /** Tail of the combined output. */
   output: string
   logPath: string
+}
+
+/**
+ * Starts a deploy command in the project folder `dir`. A project without its folder is refused:
+ * the folder is made with the project, an agent of the realm can take it away, and a command such
+ * as `rsync --delete ./` run anywhere else would publish what lies there instead. On Linux the
+ * folder is told missing by the open that enters it, which never follows a link, so a folder an
+ * agent swaps for a link that leads nowhere is refused as well.
+ */
+function startIn(
+  slug: string,
+  dir: string,
+  start: (cwd: string | undefined) => ChildProcess,
+): ChildProcess {
+  const missing = new Error(
+    `The folder of project "${slug}" does not exist: ${dir}`,
+  )
+  if (process.platform !== 'linux') {
+    if (!existsSync(dir)) throw missing
+    return spawnIn(dir, start)
+  }
+  try {
+    return spawnIn(dir, start)
+  } catch (error) {
+    if (error instanceof Error && isMissing(error.cause)) throw missing
+    throw error
+  }
 }
 
 /**
@@ -45,25 +81,62 @@ export class Deployer {
           `The card of project "${card.slug}" has no deploy command (field \`deploy\`)`,
         ),
       )
+    // The card is the assistant's to edit: its folder must not lead into another realm. The
+    // command runs where the folder led when it was checked. Links are followed only outside the
+    // other realms, so what lies there makes no difference to the answer.
+    const { foreign } = this.config.paths
+    const dir = realOutside(card.dir, foreign)
+    // A folder that holds one of another realm is refused as well, and so is one that cannot be
+    // followed any more: the answer must not tell which of the two it was.
+    const holdsForeign = (folder: string): boolean => {
+      try {
+        return overlaps(folder, foreign)
+      } catch {
+        return true
+      }
+    }
+    if (dir === undefined || holdsForeign(dir))
+      return Promise.reject(
+        new Error(
+          `The folder of project "${card.slug}" ${plain(card.dir) ? LEADS_ELSEWHERE : whyUnfollowed(card.dir, undefined)}`,
+        ),
+      )
     mkdirSync(this.config.paths.state, { recursive: true })
-    const logPath = join(this.config.paths.state, `deploy-${card.slug}.log`)
+    // A slug has no dot, so the logs of two realms never share a name.
+    const realm =
+      this.config.realm === MAIN_REALM ? '' : `${this.config.realm}.`
+    const logPath = join(
+      this.config.paths.state,
+      `deploy-${realm}${card.slug}.log`,
+    )
     const logFile = openSync(logPath, 'w')
-    const child = spawn('/bin/sh', ['-c', card.deploy], {
-      cwd: existsSync(card.dir) ? card.dir : this.config.rootDir,
-      detached: true,
-      stdio: ['ignore', logFile, logFile],
-      env: {
-        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-        HOME: process.env.HOME ?? '',
-        ASSISTANT_ROOT: this.config.rootDir,
-        ASSISTANT_DATA_DIR: this.config.paths.data,
-        // Fetching a private repository goes through the GitHub CLI credential helper.
-        ...(this.config.connectors.githubToken
-          ? { GH_TOKEN: this.config.connectors.githubToken }
-          : {}),
-      },
-    })
-    closeSync(logFile)
+    const command = card.deploy
+    const start = (cwd: string | undefined) =>
+      spawn('/bin/sh', ['-c', command], {
+        cwd,
+        detached: true,
+        stdio: ['ignore', logFile, logFile],
+        env: {
+          PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+          HOME: process.env.HOME ?? '',
+          ASSISTANT_ROOT: this.config.rootDir,
+          ASSISTANT_DATA_DIR: this.config.paths.data,
+          // Fetching a private repository goes through the GitHub CLI credential helper.
+          ...(this.config.connectors.githubToken
+            ? { GH_TOKEN: this.config.connectors.githubToken }
+            : {}),
+        },
+      })
+    let child: ChildProcess
+    try {
+      child = startIn(card.slug, dir, start)
+    } catch (error) {
+      return Promise.reject(
+        error instanceof Error ? error : new Error(String(error)),
+      )
+    } finally {
+      closeSync(logFile)
+    }
     child.unref()
 
     const tail = () => {
@@ -103,6 +176,6 @@ export async function runTracked(
     return await deployer.run(card)
   } finally {
     // Reaching this line means the deploy did not restart the gateway.
-    sessions.noteDeployFinished()
+    if (originSessionId) sessions.noteDeployFinished(originSessionId)
   }
 }

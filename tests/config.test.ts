@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { ConfigError, parseConfig } from '../src/config.ts'
@@ -119,6 +122,31 @@ test('iCloud credentials switch on both the calendar and the mail', () => {
   )
 })
 
+test('the calendar server starts from the folder of the instance, not from the session', () => {
+  const config = parseConfig(
+    {
+      ...BASE_ENV,
+      ICLOUD_USERNAME: 'me@icloud.com',
+      ICLOUD_APP_PASSWORD: 'pw',
+    },
+    '/repo',
+  )
+  const calendar = enabledConnectors(config).find(
+    connector => connector.name === 'calendar',
+  )
+  // npx runs a package of the same name from the folder it starts in, and an agent writes its home.
+  assert.deepEqual(calendar?.server, {
+    type: 'stdio',
+    command: 'sh',
+    args: ['-c', 'cd "$1" && exec npx -y caldav-mcp@2.5.1', 'sh', '/repo'],
+    env: {
+      CALDAV_BASE_URL: 'https://caldav.icloud.com',
+      CALDAV_USERNAME: 'me@icloud.com',
+      CALDAV_PASSWORD: 'pw',
+    },
+  })
+})
+
 test('the mail login can differ from the Apple ID', () => {
   const config = parseConfig(
     {
@@ -132,4 +160,28 @@ test('the mail login can differ from the Apple ID', () => {
   assert.ok(config.connectors.icloud)
   assert.equal(config.connectors.icloud.username, 'me@example.com')
   assert.equal(config.connectors.icloud.mailUsername, 'me@icloud.com')
+})
+
+test('the inbox is named as the folder itself, not as a link to it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'assistant-inbox-'))
+  mkdirSync(join(root, 'workspace', 'inbox'), { recursive: true })
+  symlinkSync(join(root, 'workspace', 'inbox'), join(root, 'inbox'))
+  const env = { ...BASE_ENV, WORKSPACE_DIR: join(root, 'workspace') }
+  assert.throws(
+    () => parseConfig({ ...env, INBOX_DIR: join(root, 'inbox') }, '/repo'),
+    (error: unknown) =>
+      error instanceof ConfigError && error.message.includes('symbolic link'),
+  )
+  const config = parseConfig(
+    { ...env, INBOX_DIR: join(root, 'workspace', 'inbox') },
+    '/repo',
+  )
+  assert.equal(config.paths.inbox, join(root, 'workspace', 'inbox'))
+  // The gateway writes attachments only into an inbox that lies where agents write anyway.
+  assert.throws(
+    () => parseConfig({ ...env, INBOX_DIR: join(root, 'apart') }, '/repo'),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.message.includes('neither in the workspace nor in the home'),
+  )
 })

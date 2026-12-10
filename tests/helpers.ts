@@ -2,12 +2,20 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { type Config, parseConfig, ROOT_DIR } from '../src/config.ts'
+import {
+  type Config,
+  parseConfig,
+  parseConfigs,
+  ROOT_DIR,
+} from '../src/config.ts'
+import { createRealm, type Realm, Realms } from '../src/realms.ts'
 import type { ChatTarget, SendOptions, Transport } from '../src/transport.ts'
 
 /** Telegram ids used in tests; privacy tests assert that they never reach a prompt. */
 export const PRIMARY_ID = 111_000_111
 export const SECOND_ID = 222_000_222
+/** The account of the additional realm in the tests that have one. */
+export const OTHER_REALM_ID = 333_000_333
 
 export const BASE_ENV: Record<string, string> = {
   ASSISTANT_NAME: 'Marta',
@@ -24,6 +32,38 @@ export function testConfig(overrides: Record<string, string> = {}): Config {
   return parseConfig({ ...BASE_ENV, DATA_DIR: data, ...overrides }, ROOT_DIR)
 }
 
+/**
+ * Configurations of the main realm and of one more realm per given set of variables: the
+ * realm files `.env.2`, `.env.3` and so on, as if they lay in the repository root.
+ */
+export function testConfigs(
+  realmFiles: Record<string, string>[],
+  overrides: Record<string, string> = {},
+): [Config, ...Config[]] {
+  const data = mkdtempSync(join(tmpdir(), 'assistant-test-'))
+  return parseConfigs(
+    { ...BASE_ENV, DATA_DIR: data, ...overrides },
+    realmFiles.map((env, index) => ({
+      key: String(index + 2),
+      path: join(ROOT_DIR, `.env.${String(index + 2)}`),
+      env,
+    })),
+    ROOT_DIR,
+  )
+}
+
+/** The realms of the given configurations, without connectors unless `parts` brings them. */
+export function testRealms(
+  configs: Config | Config[],
+  parts: Partial<Omit<Realm, 'key' | 'config'>> = {},
+): Realms {
+  return new Realms(
+    [configs]
+      .flat()
+      .map(config => createRealm(config, { connectors: [], ...parts })),
+  )
+}
+
 export interface SentMessage {
   target: ChatTarget
   markdown: string
@@ -36,14 +76,17 @@ export class FakeTransport implements Transport {
   readonly deletedThreads: number[] = []
   readonly renamed: { threadId: number; title: string }[] = []
   readonly created: string[] = []
+  /** The chat of every thread in `created`, in the same order. */
+  readonly createdIn: number[] = []
   /** Set to false to imitate a chat that cannot have threads. */
   threads = true
   private nextThread = 100
   private nextMessage = 1
 
-  createThread(_chatId: number, title: string): Promise<number | undefined> {
+  createThread(chatId: number, title: string): Promise<number | undefined> {
     if (!this.threads) return Promise.resolve(undefined)
     this.created.push(title)
+    this.createdIn.push(chatId)
     this.nextThread += 1
     return Promise.resolve(this.nextThread)
   }

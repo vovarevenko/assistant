@@ -1,16 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 
-import { ConfigError, loadConfig } from './config.ts'
-import { enabledConnectors } from './connectors.ts'
-import { Deployer } from './deploy.ts'
-import { Home } from './home.ts'
+import { launcherPath } from './agent/options.ts'
+import { runAsUser } from './agent/spawn.ts'
+import { type Config, ConfigError, loadConfigs } from './config.ts'
 import { startHttp } from './http.ts'
 import { Limits } from './limits.ts'
 import { LinearApi } from './linear/api.ts'
 import { LinearAuth } from './linear/auth.ts'
 import { logger } from './log.ts'
-import { Projects } from './projects.ts'
+import { Realms } from './realms.ts'
 import { TaskRunner } from './runner.ts'
 import { startScheduler } from './scheduler.ts'
 import { Sessions } from './sessions/service.ts'
@@ -43,39 +42,94 @@ function takeMarker(
 const short = (revision: string | undefined) =>
   revision ? `\`${revision.slice(0, 7)}\`` : '?'
 
+/**
+ * Makes the folders Claude Code keeps for each realm, as the unix user that uses them. A sandbox
+ * puts nothing in place of a closed path that does not exist yet, and a command already running
+ * there reads the folder once another realm's first session makes it: every realm's folders
+ * exist before any session starts. Claude Code takes only folders of its own user.
+ */
+async function makePrivateFolders(
+  instance: Config,
+  configs: readonly Config[],
+): Promise<void> {
+  for (const own of configs)
+    if (own.paths.temp)
+      mkdirSync(own.paths.temp.assistant, { recursive: true, mode: 0o700 })
+  const executor = configs.flatMap(own => [
+    own.paths.executorConfig,
+    ...(own.paths.temp ? [own.paths.temp.executor] : []),
+  ])
+  const { user } = instance.executor
+  if (!user) {
+    for (const dir of executor) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    return
+  }
+  try {
+    await runAsUser(user, launcherPath(instance), [
+      'mkdir',
+      '-p',
+      '-m',
+      '700',
+      ...executor,
+    ])
+  } catch (error) {
+    // Without these folders the closing of realms is weaker, without the gateway the owner has
+    // no assistant at all: it starts, and the executor's own Claude Code makes them later.
+    log.error('cannot make the folders of the executor user', { error })
+  }
+}
+
+/**
+ * Keeps only the absolute entries of `PATH`. A relative or empty entry finds programs in the
+ * folder a command runs in, and the gateway runs git by name in the home of a realm, which its
+ * assistant writes.
+ */
+function keepAbsolutePath(): void {
+  // Without a PATH programs are looked up in the folders of the system.
+  if (process.env.PATH === undefined) return
+  const entries = process.env.PATH.split(delimiter)
+  const kept = entries.filter(isAbsolute)
+  if (kept.length === entries.length) return
+  log.warn('relative entries of PATH are dropped', {
+    dropped: entries.filter(entry => !isAbsolute(entry)),
+  })
+  // An empty PATH is a relative entry itself: without one the folders of the system are used.
+  if (kept.length === 0) delete process.env.PATH
+  else process.env.PATH = kept.join(delimiter)
+}
+
 async function main(): Promise<void> {
-  const config = loadConfig()
+  keepAbsolutePath()
+  const realms = Realms.from(loadConfigs())
+  // The settings of the instance are those of the main realm.
+  const { config, projects } = realms.main
   selectLanguage(config.rootDir, config.assistant.language)
   // Files in the workspace are shared with the executor user through the group.
   process.umask(0o002)
   mkdirSync(config.paths.state, { recursive: true, mode: 0o700 })
-  for (const dir of [
-    config.paths.workspace,
-    config.paths.inbox,
-    config.paths.assistantConfig,
-  ])
-    mkdirSync(dir, { recursive: true })
-  if (!config.executor.user)
-    mkdirSync(config.paths.executorConfig, { recursive: true })
+  for (const { config: own } of realms.all) {
+    for (const dir of [
+      own.paths.workspace,
+      own.paths.inbox,
+      own.paths.assistantConfig,
+    ])
+      mkdirSync(dir, { recursive: true })
+  }
+  await makePrivateFolders(
+    config,
+    realms.all.map(realm => realm.config),
+  )
 
   const store = new Store(join(config.paths.state, 'assistant.db'))
-  const home = new Home(config)
-  await home.ensure()
-  const projects = new Projects(config)
+  store.recoverFromRestart()
+  await Promise.all(realms.all.map(realm => realm.home.ensure()))
   const limits = new Limits(store)
 
-  const bot = createBot({ config, store })
+  const bot = createBot({ realms, store })
   const transport = new TelegramTransport(bot)
-  const sessions = new Sessions({
-    config,
-    store,
-    transport,
-    limits,
-    home,
-    projects,
-    connectors: enabledConnectors(config),
-  })
+  const sessions = new Sessions({ config, store, transport, limits, realms })
 
+  // The task tracker is connected to the main realm: its projects, its sessions.
   const auth = config.linear ? new LinearAuth(config, store) : undefined
   const api = auth ? new LinearApi(auth) : undefined
   const tasks = api ? new Tasks({ config, store, api, projects }) : undefined
@@ -93,20 +147,21 @@ async function main(): Promise<void> {
       : undefined
   sessions.linearEnabled = Boolean(auth?.installed)
 
-  const deployer = new Deployer(config)
-  sessions.setToolFactory(session =>
-    toolServers(
+  sessions.setToolFactory(session => {
+    const realm = realms.get(session.realm)
+    if (!realm) throw new Error(`Realm "${session.realm}" is not configured`)
+    return toolServers(
       {
         sessions,
-        home,
-        projects,
-        deployer,
-        tasks: auth?.installed ? tasks : undefined,
+        home: realm.home,
+        projects: realm.projects,
+        deployer: realm.deployer,
+        tasks: realm === realms.main && auth?.installed ? tasks : undefined,
       },
       session,
-    ),
-  )
-  attachHandlers(bot, config, sessions, { projects, deployer })
+    )
+  })
+  attachHandlers(bot, realms, sessions)
 
   const installUrl = `${config.http.baseUrl}/linear/oauth/start`
   const http = startHttp({
@@ -130,9 +185,10 @@ async function main(): Promise<void> {
         })
     },
   })
+  const homes = realms.all.map(realm => realm.home)
   const stopScheduler = startScheduler({
     sessions,
-    home,
+    homes,
     runner: () => (auth?.installed ? runner : undefined),
   })
 
@@ -147,7 +203,7 @@ async function main(): Promise<void> {
     void bot
       .stop()
       .catch(() => undefined)
-      .then(() => home.sync())
+      .then(() => Promise.all(homes.map(home => home.sync())))
       .finally(() => {
         store.close()
         process.exit(0)
@@ -189,10 +245,10 @@ async function main(): Promise<void> {
         silent: true,
       })
     }
-  } else {
-    // A restart for any other reason must not be mistaken for the end of a deploy.
-    sessions.noteDeployFinished()
   }
+  // A restart for any other reason must not be mistaken for the end of a deploy, and a deploy
+  // the restart cut short in another realm has nothing left to report to.
+  sessions.forgetDeploys()
   if (auth && !auth.installed) {
     await sessions.notify(t('linear.notInstalled', { url: installUrl }))
   }

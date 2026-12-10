@@ -21,6 +21,7 @@ EXECUTOR_USER=executor
 SHARED_GROUP=workspace
 DATA_DIR=/var/lib/assistant
 WORKSPACE_DIR=/srv/workspace
+REALMS_DIR=/srv/realms
 NODE_MAJOR=26
 ADMIN_USER="${SUDO_USER:-}"
 
@@ -92,6 +93,19 @@ step "Folders"
 install -d -o "$GATEWAY_USER" -g "$GATEWAY_USER" -m 0700 "$DATA_DIR"
 # Shared through the group, with the setgid bit so that new files keep the group.
 install -d -o "$EXECUTOR_USER" -g "$SHARED_GROUP" -m 2775 "$WORKSPACE_DIR" "$WORKSPACE_DIR/inbox"
+# The additional realms: the gateway creates a folder per realm in here, shared through the
+# group. The folder itself is the gateway's: every name in it is taken for a realm.
+install -d -o "$GATEWAY_USER" -g "$SHARED_GROUP" -m 2755 "$REALMS_DIR"
+# The executor's Claude Code settings and transcripts of the main realm.
+install -d -o "$EXECUTOR_USER" -g "$EXECUTOR_USER" -m 0700 "/home/$EXECUTOR_USER/.claude"
+# The gateway makes a temporary folder per realm and profile at start (/tmp/assistant-<realm>,
+# /tmp/executor-<realm>). Aged out while the gateway runs, a folder would be made again by its
+# realm's next session, and a command of another realm already running would see it open. The
+# folders stay; what lies in them ages as the rest of /tmp does.
+cat > /etc/tmpfiles.d/assistant.conf <<'EOF'
+X /tmp/assistant-*
+X /tmp/executor-*
+EOF
 # The code is public; the executor needs to read it to run the Claude Code binary and the launcher.
 chown -R "$GATEWAY_USER:$GATEWAY_USER" "$ROOT"
 chmod 755 "$ROOT"
@@ -103,13 +117,18 @@ if [[ ! -f "$ROOT/.env" ]]; then
   sed -i \
     -e "s|^#\?DATA_DIR=.*|DATA_DIR=$DATA_DIR|" \
     -e "s|^#\?WORKSPACE_DIR=.*|WORKSPACE_DIR=$WORKSPACE_DIR|" \
+    -e "s|^#\?REALMS_DIR=.*|REALMS_DIR=$REALMS_DIR|" \
     -e "s|^#\?EXECUTOR_USER=.*|EXECUTOR_USER=$EXECUTOR_USER|" \
     -e "s|^#\?EXECUTOR_CONFIG_DIR=.*|EXECUTOR_CONFIG_DIR=/home/$EXECUTOR_USER/.claude|" \
     "$ROOT/.env"
   say "Created $ROOT/.env: fill it in before the first start."
 fi
-chown "$GATEWAY_USER:$GATEWAY_USER" "$ROOT/.env"
-chmod 600 "$ROOT/.env"
+# The settings files of the additional realms hold tokens as well.
+for file in "$ROOT/.env" "$ROOT"/.env.[0-9]*; do
+  [[ -f "$file" ]] || continue
+  chown "$GATEWAY_USER:$GATEWAY_USER" "$file"
+  chmod 600 "$file"
+done
 
 step "Permission to start the executor"
 sudoers="$(mktemp)"
@@ -124,6 +143,7 @@ rm -f "$sudoers"
 step "git"
 # Both users work in folders created by the other one.
 git config --system --replace-all safe.directory "$WORKSPACE_DIR/*"
+git config --system --add safe.directory "$REALMS_DIR/*"
 # `git` over HTTPS asks the GitHub CLI for credentials; the CLI takes the token from the environment.
 for user in "$GATEWAY_USER" "$EXECUTOR_USER"; do
   as_user "$user" gh auth setup-git --hostname github.com --force

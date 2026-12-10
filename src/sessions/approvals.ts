@@ -64,10 +64,18 @@ export class Approvals {
     })
   }
 
-  /** Applies a button press and returns the text for the button's toast. */
-  settle(id: string, allowed: boolean): string {
+  /**
+   * Applies a button press and returns the text for the button's toast. A request is settled
+   * from the chat it was asked in and from nowhere else: a button's payload is whatever the
+   * pressing client sends.
+   */
+  settle(id: string, allowed: boolean, chatId: number): string {
     const note = t(allowed ? 'approval.allowed' : 'approval.denied')
-    if (!this.finish(id, allowed, note)) return t('approval.toast.gone')
+    if (
+      this.pending.get(id)?.chatId !== chatId ||
+      !this.finish(id, allowed, note)
+    )
+      return t('approval.toast.gone')
     return t(allowed ? 'approval.toast.allowed' : 'approval.toast.denied')
   }
 

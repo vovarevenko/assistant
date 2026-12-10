@@ -1,14 +1,15 @@
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { autoRetry } from '@grammyjs/auto-retry'
 import { type Api, Bot, type Context } from 'grammy'
-import type { Message, ReactionType } from 'grammy/types'
+import type { Message, ReactionType, User } from 'grammy/types'
 
 import type { Config } from '../config.ts'
-import { type Deployer, runTracked } from '../deploy.ts'
+import { type DeployResult, runTracked } from '../deploy.ts'
+import { folderInside, inboxRoot, writeInside } from '../files.ts'
 import { logger } from '../log.ts'
-import type { Projects } from '../projects.ts'
+import { shownTitle } from '../projects.ts'
+import type { Realms } from '../realms.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
@@ -54,7 +55,7 @@ function commandMenu(): { command: string; description: string }[] {
 }
 
 export interface BotDeps {
-  config: Config
+  realms: Realms
   store: Store
 }
 
@@ -68,17 +69,18 @@ function stamp(now: Date): string {
 
 /** Creates the bot with access control installed. Handlers are attached by `attachHandlers`. */
 export function createBot(deps: BotDeps): Bot {
-  const { config, store } = deps
+  const { realms, store } = deps
+  // The instance is administered from the main realm: its primary account hears of strangers.
+  const { config } = realms.main
   const bot = new Bot(config.telegram.token)
   bot.api.config.use(autoRetry())
-  const allowed = new Set(config.telegram.allowedUserIds)
 
   bot.use(async (ctx, next) => {
     const id = senderId(ctx.update)
     // Service messages about the bot's own actions (forum topic created or edited, pinned
     // message) come from the bot itself: not a stranger, and nothing for the handlers.
     if (id !== undefined && id === ctx.me.id) return
-    if (id !== undefined && allowed.has(id)) {
+    if (id !== undefined && realms.ofAccount(id)) {
       // The assistant talks to the owner in private only; the owner's messages elsewhere are not for it.
       if (!ctx.chat || ctx.chat.type === 'private') await next()
       return
@@ -122,14 +124,17 @@ async function saveAttachment(
       `https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`,
     )
     if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-    mkdirSync(config.paths.inbox, { recursive: true })
-    const path = join(
-      config.paths.inbox,
-      `${stamp(new Date())}-${safeName(name)}`,
-    )
-    writeFileSync(path, Buffer.from(await response.arrayBuffer()))
-    // The executor user reads the inbox through the shared group.
-    chmodSync(path, 0o664)
+    // Agents write in the folder that holds the inbox, so a link put in place of the inbox
+    // must still lead into that folder. The executor user reads the inbox through the group.
+    const root = inboxRoot(config.paths)
+    const inbox =
+      root === undefined ? undefined : folderInside(config.paths.inbox, root)
+    if (inbox === undefined || root === undefined)
+      throw new Error(
+        `${config.paths.inbox} leads out of the workspace and the home folder`,
+      )
+    const path = join(inbox, `${stamp(new Date())}-${safeName(name)}`)
+    writeInside(path, root, Buffer.from(await response.arrayBuffer()), 0o664)
     return `[Attachment saved: ${path}]`
   } catch (error) {
     log.warn('cannot save attachment', { error })
@@ -144,25 +149,81 @@ const fullName = (user: { first_name: string; last_name?: string }): string =>
 const OWN_MESSAGE = 'the owner'
 
 /**
+ * The accounts the instance serves, as far as forwarded messages need them. A message forwarded
+ * from an account that hides the link to itself carries nothing but a display name, so the
+ * names of the served accounts are kept here, in memory only.
+ */
+class ServedAccounts {
+  private readonly realms: Realms
+  private readonly names = new Map<number, string>()
+  private readonly asked = new Set<number>()
+
+  constructor(realms: Realms) {
+    this.realms = realms
+  }
+
+  /** The key of the realm a served account belongs to. */
+  realmOf(id: number): string | undefined {
+    return this.realms.ofAccount(id)?.key
+  }
+
+  /** Remembers the current name of a served account. */
+  note(user: User): void {
+    if (this.realms.ofAccount(user.id)) this.names.set(user.id, fullName(user))
+  }
+
+  /**
+   * Asks Telegram, once per process, for the names of the served accounts that have not
+   * written since the start. An account that never opened the bot stays unknown.
+   */
+  async complete(api: Api): Promise<void> {
+    for (const realm of this.realms.all) {
+      for (const id of realm.config.telegram.allowedUserIds) {
+        if (this.names.has(id) || this.asked.has(id)) continue
+        this.asked.add(id)
+        // oxlint-disable-next-line no-await-in-loop -- a few accounts, asked once per process
+        const chat = await api.getChat(id).catch(() => undefined)
+        if (chat?.type === 'private') this.names.set(id, fullName(chat))
+      }
+    }
+  }
+
+  /** The keys of the realms that have an account with this display name. */
+  realmsNamed(name: string): string[] {
+    const keys: string[] = []
+    for (const [id, known] of this.names) {
+      const key = this.realmOf(id)
+      if (known === name && key !== undefined) keys.push(key)
+    }
+    return keys
+  }
+}
+
+/**
  * The author of a forwarded message. A message the owner wrote comes back without the name of
- * the account: what Telegram knows about the owner's accounts stays in the gateway.
+ * the account: what Telegram knows about the owner's accounts stays in the gateway. A message
+ * written from an account of another realm comes back without an author at all: the name of
+ * an account the instance serves never reaches the model. An account that hides the link to
+ * itself is told apart by its name alone.
  */
 function forwardedFrom(
   message: Message,
-  ownAccounts: readonly number[],
+  realm: string,
+  accounts: ServedAccounts,
 ): string | undefined {
   const origin = message.forward_origin
   if (!origin) return undefined
   switch (origin.type) {
-    case 'user':
-      return ownAccounts.includes(origin.sender_user.id)
-        ? OWN_MESSAGE
-        : fullName(origin.sender_user)
-    case 'hidden_user':
-      // An account that hides the link to itself is told apart by its name alone.
-      return message.from && origin.sender_user_name === fullName(message.from)
-        ? OWN_MESSAGE
-        : origin.sender_user_name
+    case 'user': {
+      const owner = accounts.realmOf(origin.sender_user.id)
+      if (owner === undefined) return fullName(origin.sender_user)
+      return owner === realm ? OWN_MESSAGE : undefined
+    }
+    case 'hidden_user': {
+      const owners = accounts.realmsNamed(origin.sender_user_name)
+      if (owners.length === 0) return origin.sender_user_name
+      return owners.includes(realm) ? OWN_MESSAGE : undefined
+    }
     case 'chat':
       return 'title' in origin.sender_chat ? origin.sender_chat.title : 'a chat'
     case 'channel':
@@ -174,15 +235,20 @@ function forwardedFrom(
 
 /**
  * Turns a Telegram message into the text an agent receives. Nothing about the account that
- * sent it is included: every allowed account is the same owner to the model.
+ * sent it is included: every account of a realm is the same owner to the model. `config` is
+ * the configuration of the realm the chat belongs to: attachments go to its inbox.
  */
 async function toInbound(
   ctx: Context,
   config: Config,
   message: Message,
+  accounts: ServedAccounts,
 ): Promise<InboundMessage | undefined> {
   const parts: string[] = []
-  const origin = forwardedFrom(message, config.telegram.allowedUserIds)
+  if (message.from) accounts.note(message.from)
+  if (message.forward_origin?.type === 'hidden_user')
+    await accounts.complete(ctx.api)
+  const origin = forwardedFrom(message, config.realm, accounts)
   if (message.forward_origin) {
     parts.push(
       origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
@@ -337,12 +403,6 @@ function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
 }
 
-/** What `/deploy` needs besides the sessions. */
-export interface DeployDeps {
-  projects: Projects
-  deployer: Deployer
-}
-
 /** Output of a deploy command as a message: fenced, and with no fence of its own inside. */
 function deployOutput(output: string): string {
   const text = output.trim().replaceAll('```', "'''")
@@ -352,16 +412,15 @@ function deployOutput(output: string): string {
 /** Lets a promise run on its own: a failure goes to the log. */
 function inBackground(work: Promise<unknown>): void {
   work.catch((error: unknown) => {
-    log.error('deploy failed', { error })
+    log.error('background command failed', { error })
   })
 }
 
 /** Attaches commands and message handlers. Handlers return at once: a turn runs in the background. */
 export function attachHandlers(
   bot: Bot,
-  config: Config,
+  realms: Realms,
   sessions: Sessions,
-  deploys: DeployDeps,
 ): void {
   const answer = (ctx: Context, markdown: string) => {
     const message = ctx.message
@@ -378,16 +437,17 @@ export function attachHandlers(
     return answer(ctx, `${t('help.intro')}\n\n${menu}`)
   })
   bot.command('sessions', ctx => answer(ctx, sessions.describe(ctx.chat.id)))
-  bot.command('status', ctx => answer(ctx, sessions.status()))
+  bot.command('status', ctx => answer(ctx, sessions.status(ctx.chat.id)))
   bot.command('stop', async ctx => {
     const message = ref(ctx)
     if (!message) return
     const stopped = await sessions.stop(message)
     await answer(ctx, t(stopped ? 'stop.stopping' : 'stop.idle'))
   })
-  bot.command('new', async ctx => {
+  // A new session may wait for the clone of its project, and updates are handled one at a time.
+  bot.command('new', ctx => {
     const message = ref(ctx)
-    if (message) await sessions.commandNew(message, commandText(ctx))
+    if (message) inBackground(sessions.commandNew(message, commandText(ctx)))
   })
   bot.command('fork', async ctx => {
     const message = ref(ctx)
@@ -423,14 +483,18 @@ export function attachHandlers(
 
   // Polling handles updates one by one, so a deploy waiting for its confirmation button
   // must not hold the handler: the press of that button is the next update.
+  // Keyed by realm and slug: two realms may each have a project of the same name.
   const deploying = new Set<string>()
   const deploy = async (
     target: ChatTarget,
     slug: string,
     origin: string | undefined,
   ) => {
-    const card = deploys.projects.get(slug)
-    if (!card) return sessions.send(target, t('deploy.unknown', { slug }))
+    // A project is deployed from a chat of its realm, by its card and with its tokens.
+    const realm = realms.ofAccount(target.chatId)
+    const card = realm?.projects.get(slug)
+    if (!realm || !card)
+      return sessions.send(target, t('deploy.unknown', { slug }))
     const command = card.deploy
     if (!command)
       return sessions.send(target, t('deploy.noCommand', { project: slug }))
@@ -440,11 +504,24 @@ export function attachHandlers(
       new AbortController().signal,
     )
     if (!allowed) return undefined
-    if (deploying.has(slug))
+    const running = `${realm.key}:${slug}`
+    if (deploying.has(running))
       return sessions.send(target, t('deploy.busy', { project: slug }))
-    deploying.add(slug)
+    deploying.add(running)
     try {
-      const result = await runTracked(deploys.deployer, sessions, card, origin)
+      let result: DeployResult
+      try {
+        result = await runTracked(realm.deployer, sessions, card, origin)
+      } catch (error) {
+        await sessions.send(
+          target,
+          t('deploy.refused', {
+            project: slug,
+            reason: error instanceof Error ? error.message : String(error),
+          }),
+        )
+        return undefined
+      }
       const headline = !result.finished
         ? t('deploy.running', { project: slug, log: result.logPath })
         : result.code === 0
@@ -456,7 +533,7 @@ export function attachHandlers(
       await sessions.send(target, `${headline}${deployOutput(result.output)}`)
       return undefined
     } finally {
-      deploying.delete(slug)
+      deploying.delete(running)
     }
   }
   bot.command('deploy', async ctx => {
@@ -468,11 +545,13 @@ export function attachHandlers(
       inBackground(deploy(message, slug, session?.id))
       return undefined
     }
-    const candidates = deploys.projects.list().filter(card => card.deploy)
+    const candidates = (
+      realms.ofAccount(message.chatId)?.projects.list() ?? []
+    ).filter(card => card.deploy)
     if (candidates.length === 0) return answer(ctx, t('deploy.none'))
     return sessions.send(message, t('deploy.choose'), {
       buttons: candidates.map(card => [
-        { text: card.title, data: `${DEPLOY_PREFIX}:${card.slug}` },
+        { text: shownTitle(card.title), data: `${DEPLOY_PREFIX}:${card.slug}` },
       ]),
     })
   })
@@ -497,7 +576,12 @@ export function attachHandlers(
     }
     const text =
       prefix === APPROVAL_PREFIX && id
-        ? sessions.approvals.settle(id, decision === 'y')
+        ? // In a private chat the account that presses is the chat.
+          sessions.approvals.settle(
+            id,
+            decision === 'y',
+            ctx.callbackQuery.from.id,
+          )
         : t('approval.toast.gone')
     await ctx.answerCallbackQuery({ text })
   })
@@ -526,8 +610,11 @@ export function attachHandlers(
     if (!taken) log.debug('reaction ignored', { emoji })
   })
 
+  const accounts = new ServedAccounts(realms)
   bot.on('message', async ctx => {
-    const inbound = await toInbound(ctx, config, ctx.message)
+    const realm = realms.ofAccount(ctx.message.chat.id)
+    if (!realm) return
+    const inbound = await toInbound(ctx, realm.config, ctx.message, accounts)
     if (inbound) await sessions.receive(inbound)
   })
 }

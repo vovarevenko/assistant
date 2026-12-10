@@ -4,10 +4,10 @@ import { test } from 'node:test'
 
 import type { MessageOrigin, Update } from 'grammy/types'
 
-import { Deployer } from '../src/deploy.ts'
-import { Home } from '../src/home.ts'
+import type { Config } from '../src/config.ts'
+import type { Deployer } from '../src/deploy.ts'
 import { Limits } from '../src/limits.ts'
-import { Projects } from '../src/projects.ts'
+import { createRealm, Realms } from '../src/realms.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
 import {
@@ -17,7 +17,15 @@ import {
   DEPLOY_PREFIX,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
-import { FakeTransport, PRIMARY_ID, SECOND_ID, testConfig } from './helpers.ts'
+import {
+  FakeTransport,
+  OTHER_REALM_ID,
+  PRIMARY_ID,
+  SECOND_ID,
+  testConfig,
+  testConfigs,
+  testRealms,
+} from './helpers.ts'
 
 interface ApiCall {
   method: string
@@ -25,9 +33,11 @@ interface ApiCall {
 }
 
 /** A bot whose API calls are recorded instead of being sent to Telegram. */
-function recordingBot() {
-  const config = testConfig()
-  const bot = createBot({ config, store: new Store(':memory:') })
+function recordingBot(configs: Config | Config[] = testConfig()) {
+  const bot = createBot({
+    realms: testRealms(configs),
+    store: new Store(':memory:'),
+  })
   bot.botInfo = {
     id: 1,
     is_bot: true,
@@ -143,6 +153,21 @@ test('every allowed account reaches the handlers, and nothing is reported about 
   assert.deepEqual(calls, [])
 })
 
+test('an account of another realm is served, and a stranger is reported to the main realm', async () => {
+  const { bot, calls, reachedHandlers } = recordingBot(
+    testConfigs([{ TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID) }]),
+  )
+  await bot.handleUpdate(
+    message(OTHER_REALM_ID, { id: OTHER_REALM_ID, type: 'private' }, 'hello'),
+  )
+  assert.equal(reachedHandlers(), 1)
+  assert.equal(calls.length, 0)
+
+  await bot.handleUpdate(message(555, { id: 555, type: 'private' }, 'hello'))
+  assert.equal(reachedHandlers(), 1)
+  assert.equal(calls[0]?.payload.chat_id, PRIMARY_ID)
+})
+
 test('the owner writing in a group is neither served nor reported', async () => {
   const { bot, calls, reachedHandlers } = recordingBot()
   await bot.handleUpdate(
@@ -155,16 +180,15 @@ test('the owner writing in a group is neither served nor reported', async () => 
 test('a restart is reported to a session only when a deploy from that session caused it', async () => {
   const config = testConfig()
   const store = new Store(':memory:')
-  const home = new Home(config)
+  const realms = testRealms(config)
+  const { home } = realms.main
   await home.ensure()
   const sessions = new Sessions({
     config,
     store,
     transport: new FakeTransport(),
     limits: new Limits(store),
-    home,
-    projects: new Projects(config),
-    connectors: [],
+    realms,
   })
 
   assert.equal(
@@ -205,38 +229,46 @@ function cleanupCommand(threadId?: number): Update {
   return update
 }
 
-/** A gateway whose bot hands inbound texts to a recorder instead of starting sessions. */
-async function receivingBot() {
-  const config = testConfig()
+/**
+ * A gateway whose bot hands inbound texts to a recorder instead of starting sessions. Telegram
+ * answers every call with `true`, or with what `respond` returns for it.
+ */
+async function receivingBot(
+  configs: Config | Config[] = testConfig(),
+  respond: (method: string, payload: Record<string, unknown>) => unknown = () =>
+    true,
+) {
   const store = new Store(':memory:')
-  const home = new Home(config)
-  await home.ensure()
+  const realms = testRealms(configs)
+  const { config } = realms.main
+  await realms.main.home.ensure()
   const transport = new FakeTransport()
-  const projects = new Projects(config)
-  const deployer = new Deployer(config)
   const sessions = new Sessions({
     config,
     store,
     transport,
     limits: new Limits(store),
-    home,
-    projects,
-    connectors: [],
+    realms,
   })
   const received: string[] = []
   sessions.receive = inbound => {
     received.push(inbound.text)
     return Promise.resolve()
   }
-  const bot = createBot({ config, store })
+  const bot = createBot({ realms, store })
   bot.botInfo = {
     id: 1,
     is_bot: true,
     first_name: 'Bot',
     username: 'test_bot',
   } as typeof bot.botInfo
-  bot.api.config.use(() => Promise.resolve({ ok: true, result: true } as never))
-  attachHandlers(bot, config, sessions, { projects, deployer })
+  bot.api.config.use((_previous, method, payload) =>
+    Promise.resolve({
+      ok: true,
+      result: respond(method, payload as Record<string, unknown>),
+    } as never),
+  )
+  attachHandlers(bot, realms, sessions)
   return { bot, store, transport, received }
 }
 
@@ -273,7 +305,9 @@ function forwarded(origin: MessageOrigin): Update {
 }
 
 test('a forwarded message names its author, except when the owner wrote it', async () => {
-  const { bot, received } = await receivingBot()
+  const { bot, received } = await receivingBot(
+    testConfigs([{ TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID) }]),
+  )
   const date = 1_796_700_000
   const origins: MessageOrigin[] = [
     {
@@ -295,6 +329,17 @@ test('a forwarded message names its author, except when the owner wrote it', asy
     // The sending account itself, with the link to it hidden in its privacy settings.
     { type: 'hidden_user', date, sender_user_name: 'Eve' },
     { type: 'hidden_user', date, sender_user_name: 'Bob' },
+    // An account of another realm: the instance serves it, so its name is not passed on.
+    {
+      type: 'user',
+      date,
+      sender_user: {
+        id: OTHER_REALM_ID,
+        is_bot: false,
+        first_name: 'Maria',
+        last_name: 'Other',
+      },
+    },
   ]
   for (const origin of origins) {
     // oxlint-disable-next-line no-await-in-loop -- the updates arrive one after another
@@ -307,31 +352,85 @@ test('a forwarded message names its author, except when the owner wrote it', asy
       '[Forwarded message, author: the owner]',
       '[Forwarded message, author: the owner]',
       '[Forwarded message, author: Bob]',
+      '[Forwarded message]',
     ],
   )
 })
 
+test('a forward from a hidden account of another realm comes without the name of that account', async () => {
+  const asked: unknown[] = []
+  const { bot, received } = await receivingBot(
+    testConfigs([
+      { TELEGRAM_ALLOWED_USER_IDS: `${String(OTHER_REALM_ID)},777` },
+    ]),
+    (method, payload) => {
+      if (method !== 'getChat') return true
+      asked.push(payload.chat_id)
+      // Telegram knows the accounts that opened the bot; 777 never did.
+      return payload.chat_id === OTHER_REALM_ID
+        ? {
+            id: OTHER_REALM_ID,
+            type: 'private',
+            first_name: 'Maria',
+            last_name: 'Other',
+          }
+        : undefined
+    },
+  )
+  const date = 1_796_700_000
+  for (const name of ['Maria Other', 'Bob', 'Maria Other']) {
+    // oxlint-disable-next-line no-await-in-loop -- the updates arrive one after another
+    await bot.handleUpdate(
+      forwarded({ type: 'hidden_user', date, sender_user_name: name }),
+    )
+  }
+  assert.deepEqual(
+    received.map(text => text.split('\n')[0]),
+    [
+      '[Forwarded message]',
+      '[Forwarded message, author: Bob]',
+      '[Forwarded message]',
+    ],
+  )
+  // Each account the gateway has not heard from is asked about once.
+  assert.deepEqual(
+    asked.toSorted(),
+    [777, OTHER_REALM_ID, SECOND_ID].toSorted(),
+  )
+
+  // The account of the other realm forwards a hidden message of the owner's main account.
+  const fromOther = message(
+    OTHER_REALM_ID,
+    { id: OTHER_REALM_ID, type: 'private' },
+    'the forwarded text',
+  )
+  if (fromOther.message) {
+    fromOther.message.from = {
+      id: OTHER_REALM_ID,
+      is_bot: false,
+      first_name: 'Maria',
+      last_name: 'Other',
+    }
+    fromOther.message.forward_origin = {
+      type: 'hidden_user',
+      date,
+      sender_user_name: 'Eve',
+    }
+  }
+  await bot.handleUpdate(fromOther)
+  assert.equal(received.at(-1)?.split('\n')[0], '[Forwarded message]')
+})
+
 /** A gateway with a bot whose Telegram calls are swallowed, for the `/deploy` tests. */
-async function deployFixture() {
+async function deployFixture(refusal?: string) {
   const config = testConfig()
   const store = new Store(':memory:')
-  const home = new Home(config)
-  await home.ensure()
   const transport = new FakeTransport()
-  const projects = new Projects(config)
-  const sessions = new Sessions({
-    config,
-    store,
-    transport,
-    limits: new Limits(store),
-    home,
-    projects,
-    connectors: [],
-  })
   const ran: string[] = []
   const deployer = {
     run: (card: { slug: string }) => {
       ran.push(card.slug)
+      if (refusal !== undefined) return Promise.reject(new Error(refusal))
       return Promise.resolve({
         finished: true,
         code: 0,
@@ -340,7 +439,17 @@ async function deployFixture() {
       })
     },
   } as unknown as Deployer
-  const bot = createBot({ config, store })
+  const realms = testRealms(config, { deployer })
+  const { projects } = realms.main
+  await realms.main.home.ensure()
+  const sessions = new Sessions({
+    config,
+    store,
+    transport,
+    limits: new Limits(store),
+    realms,
+  })
+  const bot = createBot({ realms, store })
   bot.botInfo = {
     id: 1,
     is_bot: true,
@@ -348,7 +457,7 @@ async function deployFixture() {
     username: 'test_bot',
   } as typeof bot.botInfo
   bot.api.config.use(() => Promise.resolve({ ok: true, result: true } as never))
-  attachHandlers(bot, config, sessions, { projects, deployer })
+  attachHandlers(bot, realms, sessions)
   const addProject = (slug: string, deploy?: string) => {
     projects.save({
       slug,
@@ -362,8 +471,12 @@ async function deployFixture() {
   return { bot, store, transport, sessions, projects, ran, addProject }
 }
 
-function deployCommand(text: string, threadId?: number): Update {
-  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, text)
+function deployCommand(
+  text: string,
+  threadId?: number,
+  from: number = PRIMARY_ID,
+): Update {
+  const update = message(from, { id: from, type: 'private' }, text)
   if (update.message) {
     update.message.entities = [{ type: 'bot_command', offset: 0, length: 7 }]
     if (threadId !== undefined) update.message.message_thread_id = threadId
@@ -375,6 +488,7 @@ function deployCommand(text: string, threadId?: number): Update {
 function pressApproval(
   transport: FakeTransport,
   allow: boolean,
+  from: number = PRIMARY_ID,
 ): Update | undefined {
   const data = transport.sent
     .at(-1)
@@ -387,7 +501,7 @@ function pressApproval(
     update_id: updateId,
     callback_query: {
       id: String(updateId),
-      from: { id: PRIMARY_ID, is_bot: false, first_name: 'X' },
+      from: { id: from, is_bot: false, first_name: 'X' },
       chat_instance: 'x',
       data,
     },
@@ -415,6 +529,117 @@ test('/deploy with a slug asks for confirmation, then runs the project deploy', 
     transport.sent.at(-1)?.markdown,
     `${t('deploy.done', { project: 'blog' })}\n\n\`\`\`\nall good\n\`\`\``,
   )
+})
+
+test('/deploy reports a refusal after confirmation', async () => {
+  const reason = 'The project folder does not exist'
+  const { bot, transport, ran, addProject } = await deployFixture(reason)
+  addProject('blog', 'echo hi')
+  await bot.handleUpdate(deployCommand('/deploy blog'))
+  await settle()
+
+  const press = pressApproval(transport, true)
+  assert.ok(press)
+  await bot.handleUpdate(press)
+  await settle()
+  assert.deepEqual(ran, ['blog'])
+  assert.equal(
+    transport.sent.at(-1)?.markdown,
+    t('deploy.refused', { project: 'blog', reason }),
+  )
+})
+
+test('a confirmation is settled from the chat it was asked in and from no other', async () => {
+  const { bot, transport, ran, addProject } = await deployFixture()
+  addProject('blog', 'echo hi')
+  await bot.handleUpdate(deployCommand('/deploy blog'))
+  await settle()
+  const elsewhere = pressApproval(transport, true, SECOND_ID)
+  assert.ok(elsewhere)
+  await bot.handleUpdate(elsewhere)
+  await settle()
+  assert.deepEqual(ran, [])
+
+  const here = pressApproval(transport, true)
+  assert.ok(here)
+  await bot.handleUpdate(here)
+  await settle()
+  assert.deepEqual(ran, ['blog'])
+})
+
+test('/deploy works with the projects and the tokens of the realm of its chat', async () => {
+  const configs = testConfigs([
+    { TELEGRAM_ALLOWED_USER_IDS: String(OTHER_REALM_ID) },
+  ])
+  const ran: string[] = []
+  const realms = new Realms(
+    configs.map(config =>
+      createRealm(config, {
+        connectors: [],
+        deployer: {
+          run: (card: { slug: string }) => {
+            ran.push(`${config.realm}: ${card.slug}`)
+            return Promise.resolve({
+              finished: true,
+              code: 0,
+              output: '',
+              logPath: '/log',
+            })
+          },
+        } as unknown as Deployer,
+      }),
+    ),
+  )
+  await Promise.all(realms.all.map(realm => realm.home.ensure()))
+  const other = realms.get('2')
+  assert.ok(other)
+  other.projects.save({
+    slug: 'site',
+    title: 'Site',
+    status: 'active',
+    dir: join(other.config.paths.workspace, 'site'),
+    deploy: 'echo hi',
+    body: '',
+  })
+  const store = new Store(':memory:')
+  const transport = new FakeTransport()
+  const sessions = new Sessions({
+    config: configs[0],
+    store,
+    transport,
+    limits: new Limits(store),
+    realms,
+  })
+  const bot = createBot({ realms, store })
+  bot.botInfo = {
+    id: 1,
+    is_bot: true,
+    first_name: 'Bot',
+    username: 'test_bot',
+  } as typeof bot.botInfo
+  bot.api.config.use(() => Promise.resolve({ ok: true, result: true } as never))
+  attachHandlers(bot, realms, sessions)
+
+  // In the main realm there is no such project, and its list of deploys is empty.
+  await bot.handleUpdate(deployCommand('/deploy site'))
+  await settle()
+  assert.equal(
+    transport.sent.at(-1)?.markdown,
+    t('deploy.unknown', { slug: 'site' }),
+  )
+  await bot.handleUpdate(deployCommand('/deploy'))
+  assert.equal(transport.sent.at(-1)?.markdown, t('deploy.none'))
+
+  await bot.handleUpdate(
+    deployCommand('/deploy site', undefined, OTHER_REALM_ID),
+  )
+  await settle()
+  const press = pressApproval(transport, true, OTHER_REALM_ID)
+  assert.ok(press)
+  await bot.handleUpdate(press)
+  await settle()
+  assert.deepEqual(ran, ['2: site'])
+  assert.equal(transport.sent.at(-1)?.target.chatId, OTHER_REALM_ID)
 })
 
 test('a declined /deploy runs nothing', async () => {

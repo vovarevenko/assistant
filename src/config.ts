@@ -1,8 +1,17 @@
-import { existsSync } from 'node:fs'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseEnv } from 'node:util'
 
 import { z } from 'zod'
+
+import { closedReal, inboxRoot, within } from './files.ts'
 
 /** Repository root: the directory that contains `src/`. */
 export const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -39,6 +48,7 @@ const EnvSchema = z.object({
   HOME_REPO: z.string().optional(),
   WORKSPACE_DIR: z.string().optional(),
   INBOX_DIR: z.string().optional(),
+  REALMS_DIR: z.string().optional(),
   JOURNAL_TAIL_LINES: positiveInt(60),
 
   EXECUTOR_USER: z.string().optional(),
@@ -77,8 +87,49 @@ const EnvSchema = z.object({
 /** Every environment variable the gateway understands. */
 export const ENV_KEYS: readonly string[] = Object.keys(EnvSchema.shape)
 
+/** Key of the realm that `.env` describes. */
+export const MAIN_REALM = 'main'
+
+/**
+ * What a realm file (`.env.<number>`) may set: the accounts of the realm and what is its own.
+ * Everything else describes the instance and is set in `.env`.
+ */
+export const REALM_KEYS: readonly string[] = [
+  'TELEGRAM_ALLOWED_USER_IDS',
+  'OWNER_TIMEZONE',
+  'HOME_REPO',
+  'GITHUB_TOKEN',
+  'GIT_USER_NAME',
+  'GIT_USER_EMAIL',
+  'ICLOUD_USERNAME',
+  'ICLOUD_APP_PASSWORD',
+  'ICLOUD_MAIL_USERNAME',
+  'CLOUDFLARE_API_TOKEN',
+]
+
+/**
+ * Of those, what a realm takes from `.env` when its own file leaves it out. Accounts, tools and
+ * the commit author are never taken over: a realm that names no mailbox must not get the
+ * mailbox of another one.
+ */
+const REALM_INHERITED = new Set(['OWNER_TIMEZONE'])
+
+/** Set in `.env` for the main realm only: the folders of another realm follow from its number. */
+const MAIN_ONLY = new Set([
+  'HOME_DIR',
+  'WORKSPACE_DIR',
+  'INBOX_DIR',
+  'EXECUTOR_CONFIG_DIR',
+])
+
+/**
+ * The configuration of one realm. Every realm has its own: the settings of the instance are
+ * the same in all of them, the accounts, the tools and the folders differ.
+ */
 export interface Config {
   rootDir: string
+  /** The realm this configuration describes: `main` for `.env`, the number for `.env.<number>`. */
+  realm: string
   assistant: {
     name: string
     aliases: string[]
@@ -103,6 +154,20 @@ export interface Config {
     inbox: string
     assistantConfig: string
     executorConfig: string
+    /** Files and folders with the gateway's secrets: no agent reads them. */
+    secrets: string[]
+    /** What belongs to the other realms: the agents of this realm read none of it. */
+    foreign: string[]
+    /**
+     * The code of the instance, which no agent changes: its plugins give every agent hooks,
+     * skills and subagents, and the gateway runs the rest.
+     */
+    code: string[]
+    /**
+     * Where Claude Code keeps the temporary files of the sessions of this realm, by profile.
+     * Set when the instance has several realms; a single realm uses Claude Code's own folder.
+     */
+    temp?: { assistant: string; executor: string }
   }
   home: { repo?: string; journalTailLines: number }
   executor: {
@@ -171,20 +236,31 @@ function isValidTimezone(timezone: string): boolean {
   }
 }
 
-/** Builds the typed configuration from environment variables. Empty values count as unset. */
-export function parseConfig(
-  env: Record<string, string | undefined>,
-  rootDir: string = ROOT_DIR,
-): Config {
-  const present = Object.fromEntries(
+type Env = Record<string, string | undefined>
+
+/** The variables that are set: an empty value counts as unset. */
+const presentIn = (env: Env): Record<string, string> =>
+  Object.fromEntries(
     Object.entries(env).filter(
-      ([, value]) => value !== undefined && value.trim() !== '',
+      (entry): entry is [string, string] =>
+        entry[1] !== undefined && entry[1].trim() !== '',
     ),
   )
+
+/**
+ * Builds the typed configuration of the main realm from environment variables. `source` names
+ * the file in error messages.
+ */
+export function parseConfig(
+  env: Env,
+  rootDir: string = ROOT_DIR,
+  source = '.env',
+): Config {
+  const present = presentIn(env)
   const missing = REQUIRED.filter(name => !(name in present))
   if (missing.length > 0) {
     throw new ConfigError(
-      `Required variables are missing in .env: ${missing.join(', ')}`,
+      `Required variables are missing in ${source}: ${missing.join(', ')}`,
     )
   }
   const parsed = EnvSchema.safeParse(present)
@@ -192,7 +268,7 @@ export function parseConfig(
     const problems = parsed.error.issues.map(
       issue => `${issue.path.join('.')}: ${issue.message}`,
     )
-    throw new ConfigError(`Invalid .env:\n  ${problems.join('\n  ')}`)
+    throw new ConfigError(`Invalid ${source}:\n  ${problems.join('\n  ')}`)
   }
   const e = parsed.data
   const problems: string[] = []
@@ -219,18 +295,38 @@ export function parseConfig(
     problems.push('ICLOUD_USERNAME and ICLOUD_APP_PASSWORD are set together')
   }
   if (problems.length > 0) {
-    throw new ConfigError(`Invalid .env:\n  ${problems.join('\n  ')}`)
+    throw new ConfigError(`Invalid ${source}:\n  ${problems.join('\n  ')}`)
   }
 
-  const abs = (path: string) =>
-    isAbsolute(path) ? path : resolve(rootDir, path)
+  // Paths are compared as text in many places, so each is spelled one way: no `.`, `..`, doubled or trailing slash.
+  const abs = (path: string) => resolve(rootDir, path)
   const data = abs(e.DATA_DIR)
+  const state = resolve(data, 'state')
   const workspace = e.WORKSPACE_DIR
     ? abs(e.WORKSPACE_DIR)
     : resolve(data, 'workspace')
+  const home = e.HOME_DIR ? abs(e.HOME_DIR) : resolve(data, 'home')
+  const inbox = e.INBOX_DIR ? abs(e.INBOX_DIR) : resolve(workspace, 'inbox')
+  // The gateway writes attachments and mail into the inbox through its links. A link named as
+  // the inbox leads wherever its target is moved to, and the target may lie where agents write.
+  if (
+    e.INBOX_DIR &&
+    lstatSync(inbox, { throwIfNoEntry: false })?.isSymbolicLink()
+  ) {
+    throw new ConfigError(
+      `Invalid ${source}: INBOX_DIR is a symbolic link, name the folder it leads to`,
+    )
+  }
+  // The gateway checks what it writes there against the folder that holds the inbox.
+  if (inboxRoot({ inbox, workspace, home }) === undefined) {
+    throw new ConfigError(
+      `Invalid ${source}: INBOX_DIR lies neither in the workspace nor in the home folder`,
+    )
+  }
 
   return {
     rootDir,
+    realm: MAIN_REALM,
     assistant: {
       name: e.ASSISTANT_NAME,
       aliases: list(e.ASSISTANT_ALIASES),
@@ -256,14 +352,17 @@ export function parseConfig(
     },
     paths: {
       data,
-      state: resolve(data, 'state'),
-      home: e.HOME_DIR ? abs(e.HOME_DIR) : resolve(data, 'home'),
+      state,
+      home,
       workspace,
-      inbox: e.INBOX_DIR ? abs(e.INBOX_DIR) : resolve(workspace, 'inbox'),
+      inbox,
       assistantConfig: resolve(data, 'claude-assistant'),
       executorConfig: e.EXECUTOR_CONFIG_DIR
         ? abs(e.EXECUTOR_CONFIG_DIR)
         : resolve(data, 'claude-executor'),
+      secrets: [join(rootDir, '.env'), state],
+      foreign: [],
+      code: [],
     },
     home: { repo: e.HOME_REPO, journalTailLines: e.JOURNAL_TAIL_LINES },
     executor: {
@@ -316,9 +415,327 @@ export function parseConfig(
   }
 }
 
-/** Loads `.env` from the repository root (or `ASSISTANT_ENV_FILE`) and parses the configuration. */
-export function loadConfig(): Config {
-  const envFile = process.env.ASSISTANT_ENV_FILE ?? resolve(ROOT_DIR, '.env')
+/** A realm file as it was read: `.env.<key>` and the variables it sets. */
+export interface RealmFile {
+  /** The number after `.env.`: it names the realm in the state and in the paths of its folders. */
+  key: string
+  path: string
+  env: Env
+}
+
+/** The paths that are not inside another path of the list. */
+const outermost = (paths: string[]): string[] =>
+  [...new Set(paths)].filter(
+    path => !paths.some(other => other !== path && within(path, other)),
+  )
+
+/**
+ * By default Claude Code keeps the temporary files of every session of a unix user in one folder,
+ * `/tmp/claude-<uid>`: documents it unpacks, output of background commands, whatever an agent
+ * saves to `$TMPDIR`. Realms get a folder each. It lies right in the temporary folder of the
+ * system because Claude Code gives the path to shell commands only while it is short, and goes
+ * back to the shared folder without a word when it is not.
+ */
+const TEMP_ROOT = realpathSync('/tmp')
+
+/** A realm file is named after the main one, with a number: `.env.2` next to `.env`. */
+const REALM_NUMBER = /^[1-9]\d{0,2}$/
+
+/** The temporary folders of a realm, by profile. */
+const tempOf = (realm: string): { assistant: string; executor: string } => ({
+  assistant: join(TEMP_ROOT, `assistant-${realm}`),
+  executor: join(TEMP_ROOT, `executor-${realm}`),
+})
+
+/** Names in a folder; a folder that is not there yet has none. */
+const entries = (dir: string): string[] =>
+  existsSync(dir) ? readdirSync(dir) : []
+
+/**
+ * The entries of the instance folder that hold no folder of a realm: a data folder kept inside
+ * the instance folder stays open to its agents, everything else there is code.
+ */
+const instanceCode = (
+  rootDir: string,
+  data: readonly string[],
+  secrets: readonly string[],
+): string[] =>
+  entries(rootDir)
+    .map(name => join(rootDir, name))
+    .filter(
+      path =>
+        !secrets.includes(path) && !data.some(folder => within(folder, path)),
+    )
+
+/** A path with its links followed as far as the gateway sees, or as written when it cannot be followed. */
+function followed(path: string): string {
+  try {
+    return closedReal(path)
+  } catch {
+    return path
+  }
+}
+
+/**
+ * Checks that no folder an agent writes holds the instance, links followed: its agents would
+ * change the code that every realm runs, and add realm files next to `.env`.
+ */
+function checkApart(config: Config): void {
+  const instance = followed(config.rootDir)
+  const holder = ownFolders(config).find(folder =>
+    within(instance, followed(folder)),
+  )
+  if (holder) {
+    throw new ConfigError(
+      `Invalid .env: ${holder} of the realm "${config.realm}" holds the folder of the instance ${config.rootDir}. ` +
+        'Folders the agents write (WORKSPACE_DIR, HOME_DIR, INBOX_DIR, EXECUTOR_CONFIG_DIR) must lie outside it',
+    )
+  }
+}
+
+/**
+ * Names the system itself keeps in a folder: the root of a file system has `lost+found`, and the
+ * Finder of macOS leaves `.DS_Store` in a folder it shows.
+ */
+const SYSTEM_ENTRIES = new Set(['lost+found', '.DS_Store'])
+
+/** The folders a realm keeps its own data in. */
+const ownFolders = (config: Config): string[] =>
+  outermost([
+    config.paths.home,
+    config.paths.assistantConfig,
+    config.paths.workspace,
+    config.paths.inbox,
+    config.paths.executorConfig,
+    ...Object.values(config.paths.temp ?? {}),
+  ])
+
+function parseRealm(
+  main: Config,
+  env: Env,
+  file: RealmFile,
+  shared: string,
+): Config {
+  const source = basename(file.path)
+  const present = presentIn(file.env)
+  const misplaced = Object.keys(present).filter(
+    name => !REALM_KEYS.includes(name),
+  )
+  if (misplaced.length > 0) {
+    throw new ConfigError(
+      `Invalid ${source}: ${misplaced.join(', ')} cannot differ between realms and is set in .env. ` +
+        `A realm file takes: ${REALM_KEYS.join(', ')}`,
+    )
+  }
+  const inherited = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !MAIN_ONLY.has(name) &&
+        !name.startsWith('LINEAR_') &&
+        (!REALM_KEYS.includes(name) || REALM_INHERITED.has(name)),
+    ),
+  )
+  if (!('TELEGRAM_ALLOWED_USER_IDS' in present)) {
+    throw new ConfigError(
+      `Required variables are missing in ${source}: TELEGRAM_ALLOWED_USER_IDS`,
+    )
+  }
+  const config = parseConfig({ ...inherited, ...present }, main.rootDir, source)
+  const own = resolve(main.paths.data, 'realms', file.key)
+  const workspace = resolve(shared, file.key, 'workspace')
+  return {
+    ...config,
+    realm: file.key,
+    paths: {
+      ...config.paths,
+      home: resolve(own, 'home'),
+      assistantConfig: resolve(own, 'claude-assistant'),
+      workspace,
+      inbox: resolve(workspace, 'inbox'),
+      executorConfig: resolve(shared, file.key, 'claude-executor'),
+    },
+  }
+}
+
+/**
+ * Builds the configuration of every realm: the main one from `env`, one more from each realm
+ * file. The main realm comes first. `stray` lists the files next to `.env` that look like realm
+ * files and are not realm files: they may hold tokens, and closing them to the agents would
+ * hand their names to the model, so the gateway does not start beside them. With no realm
+ * files and no folders of a removed realm the result is what `parseConfig` gives.
+ */
+export function parseConfigs(
+  env: Env,
+  files: RealmFile[],
+  rootDir: string = ROOT_DIR,
+  stray: readonly string[] = [],
+  envFile: string = join(rootDir, '.env'),
+): [Config, ...Config[]] {
+  if (stray.length > 0) {
+    throw new ConfigError(
+      `Files next to .env that carry its name and are not realm files: ${stray.map(path => basename(path)).join(', ')}. ` +
+        'A realm file is named .env.<number> from 1 to 999; copies of .env hold its secrets: rename them or move them out of the folder',
+    )
+  }
+  const main = parseConfig(env, rootDir)
+  main.paths.secrets = [envFile, main.paths.state]
+
+  const { data } = main.paths
+  const realmsDir = presentIn(env).REALMS_DIR
+  // What the gateway alone reads of a realm, and what the executor user shares with it.
+  const kept = resolve(data, 'realms')
+  const shared = realmsDir ? resolve(rootDir, realmsDir) : kept
+  // A realm that lost its file keeps its folders until the administrator removes them: the
+  // realms found on the disk are closed just as the realms that have a file. A folder under any
+  // other name (`2.old`, kept aside) may hold a realm's notes and projects as well, and closing
+  // it would hand its name to the model with the rules: the gateway does not start beside it.
+  const found = [...new Set([...entries(kept), ...entries(shared)])].filter(
+    name => !SYSTEM_ENTRIES.has(name),
+  )
+  const odd = found.filter(name => !REALM_NUMBER.test(name))
+  if (odd.length > 0) {
+    throw new ConfigError(
+      `Entries in ${[...new Set([kept, shared])].join(' and ')} that are not realm numbers: ${odd.join(', ')}. ` +
+        'Only the folders of realms lie there. Keep the rest where neither unix user reads, for example as an archive in /root, and remove it from both folders',
+    )
+  }
+  checkApart(main)
+  if (files.length === 0 && found.length === 0) {
+    main.paths.code = instanceCode(
+      rootDir,
+      [main.paths.data, ...ownFolders(main)],
+      main.paths.secrets,
+    )
+    return [main]
+  }
+
+  if (files.length > 0 && main.executor.user && !realmsDir) {
+    throw new ConfigError(
+      'Invalid .env: REALMS_DIR is not set. With EXECUTOR_USER the folders of the additional realms ' +
+        'lie where both unix users reach them, see the section on realms in README.md',
+    )
+  }
+  if (!main.executor.sandbox) {
+    throw new ConfigError(
+      'Invalid .env: SANDBOX=off. The realms share two unix users, and only the sandbox keeps ' +
+        'the agents of one realm out of the folders of another. The folders of a removed realm ' +
+        'count too: delete them, see the section on realms in README.md',
+    )
+  }
+  const realms = files.map(file => parseRealm(main, env, file, shared))
+  const all: [Config, ...Config[]] = [main, ...realms]
+
+  const owners = new Map<number, string>()
+  for (const config of all) {
+    for (const id of config.telegram.allowedUserIds) {
+      const other = owners.get(id)
+      if (other !== undefined) {
+        throw new ConfigError(
+          `Telegram account ${String(id)} is listed for the realms "${other}" and "${config.realm}": an account belongs to one realm`,
+        )
+      }
+      owners.set(id, config.realm)
+    }
+  }
+
+  const secrets = [envFile, ...files.map(file => file.path), main.paths.state]
+  if (realms.length > 0)
+    for (const config of all) config.paths.temp = tempOf(config.realm)
+  for (const config of realms) checkApart(config)
+  const code = instanceCode(
+    rootDir,
+    [main.paths.data, kept, shared, ...all.flatMap(ownFolders)],
+    secrets,
+  )
+  const others = [
+    ...new Set([...realms.map(realm => realm.realm), ...found]),
+  ].map(key => ({
+    key,
+    folders: [resolve(kept, key), resolve(shared, key)],
+    temp: Object.values(tempOf(key)),
+  }))
+  for (const config of all) {
+    const foreign = others.filter(other => other.key !== config.realm)
+    config.paths.secrets = secrets
+    config.paths.code = code
+    config.paths.foreign = outermost(
+      config === main
+        ? [kept, shared, ...foreign.flatMap(other => other.temp)]
+        : [
+            ...ownFolders(main),
+            ...foreign.flatMap(other => other.folders),
+            ...foreign.flatMap(other => other.temp),
+          ],
+    )
+    for (const own of ownFolders(config)) {
+      const clash = config.paths.foreign.find(
+        other => within(own, other) || within(other, own),
+      )
+      if (clash) {
+        throw new ConfigError(
+          `Invalid .env: ${own} of the realm "${config.realm}" and ${clash} of another realm lie one inside the other. ` +
+            'Set REALMS_DIR, WORKSPACE_DIR and HOME_DIR apart',
+        )
+      }
+    }
+  }
+  return all
+}
+
+/**
+ * Names in the folder of `envFile` that carry its name, split into realm files and the rest.
+ * The rest are copies an editor or a person left (`.env~`, `#.env#`, `.env.2.bak`), and a copy
+ * holds the secrets of the file it was made from.
+ */
+function siblings(envFile: string): { realms: string[]; other: string[] } {
+  const dir = dirname(envFile)
+  const base = basename(envFile)
+  const prefix = `${base}.`
+  const names = existsSync(dir)
+    ? readdirSync(dir).filter(name => name !== base && name.includes(base))
+    : []
+  const isRealm = (name: string) =>
+    name.startsWith(prefix) && REALM_NUMBER.test(name.slice(prefix.length))
+  return {
+    realms: names.filter(isRealm),
+    other: names.filter(name => !isRealm(name) && name !== `${base}.example`),
+  }
+}
+
+/** Reads the realm files next to the main file, in the order of their numbers. */
+export function readRealmFiles(envFile: string): RealmFile[] {
+  const dir = dirname(envFile)
+  const prefix = `${basename(envFile)}.`
+  return siblings(envFile)
+    .realms.map(name => ({
+      key: name.slice(prefix.length),
+      path: join(dir, name),
+      env: parseEnv(readFileSync(join(dir, name), 'utf8')),
+    }))
+    .toSorted((a, b) => Number(a.key) - Number(b.key))
+}
+
+/** Files that look like a realm file by their name and are not loaded as one. */
+export function strayRealmFiles(envFile: string): string[] {
+  return siblings(envFile).other
+}
+
+/** The main settings file: `.env` in the repository root, or `ASSISTANT_ENV_FILE`. */
+export const envFilePath = (): string =>
+  resolve(process.env.ASSISTANT_ENV_FILE ?? join(ROOT_DIR, '.env'))
+
+/**
+ * Loads `.env` and the realm files next to it and builds the configuration of every realm,
+ * the main one first. The variables of a realm file never enter the environment of the process.
+ */
+export function loadConfigs(): [Config, ...Config[]] {
+  const envFile = envFilePath()
   if (existsSync(envFile)) process.loadEnvFile(envFile)
-  return parseConfig(process.env)
+  return parseConfigs(
+    process.env,
+    readRealmFiles(envFile),
+    ROOT_DIR,
+    strayRealmFiles(envFile).map(name => join(dirname(envFile), name)),
+    envFile,
+  )
 }

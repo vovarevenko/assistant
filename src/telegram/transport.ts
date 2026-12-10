@@ -5,6 +5,7 @@ import { t } from '../texts.ts'
 import type {
   Button,
   ChatTarget,
+  OutgoingFile,
   SendOptions,
   Transport,
 } from '../transport.ts'
@@ -174,12 +175,12 @@ export class TelegramTransport implements Transport {
 
   async sendFile(
     target: ChatTarget,
-    path: string,
+    file: OutgoingFile,
     caption?: string,
   ): Promise<number> {
     const message = await this.bot.api.sendDocument(
       target.chatId,
-      new InputFile(path),
+      new InputFile(file.bytes, file.name),
       { ...thread(target), caption },
     )
     return message.message_id

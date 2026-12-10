@@ -11,7 +11,8 @@ const SWEEP_MS = 3_600_000
 
 export interface SchedulerDeps {
   sessions: Sessions
-  home: Home
+  /** The home repository of every realm. */
+  homes: Home[]
   /** Absent when Linear is not connected or its application is not installed yet. */
   runner: () => TaskRunner | undefined
 }
@@ -27,11 +28,13 @@ function guarded(name: string, job: () => Promise<unknown>): () => void {
 
 /**
  * The gateway's clock. Three periodic jobs: start due tasks, commit and push the home
- * repository, delete expired sessions. Returns a function that stops them.
+ * repositories, delete expired sessions. Returns a function that stops them.
  */
 export function startScheduler(deps: SchedulerDeps): () => void {
   const tick = guarded('task tick', async () => deps.runner()?.tick())
-  const sync = guarded('home sync', () => deps.home.sync())
+  const sync = guarded('home sync', () =>
+    Promise.all(deps.homes.map(home => home.sync())),
+  )
   const sweep = guarded('session sweep', () => deps.sessions.sweepExpired())
 
   const timers = [

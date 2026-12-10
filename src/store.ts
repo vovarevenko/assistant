@@ -3,6 +3,8 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 
+import { MAIN_REALM } from './config.ts'
+
 export type SessionKind = 'assistant' | 'executor'
 export type SessionStatus = 'idle' | 'running' | 'deleted'
 
@@ -10,6 +12,8 @@ export type SessionStatus = 'idle' | 'running' | 'deleted'
 export interface SessionRow {
   id: string
   kind: SessionKind
+  /** Key of the realm the session belongs to; it never changes. */
+  realm: string
   /** Project slug for executor sessions; null for assistant sessions. */
   project: string | null
   chat_id: number | null
@@ -159,6 +163,7 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN waiting_tasks TEXT NOT NULL DEFAULT '';
   ALTER TABLE sessions ADD COLUMN handoff TEXT NOT NULL DEFAULT '';
   `,
+  `ALTER TABLE sessions ADD COLUMN realm TEXT NOT NULL DEFAULT 'main';`,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -190,6 +195,8 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
 export interface NewSession {
   kind: SessionKind
   cwd: string
+  /** The main realm when left out. */
+  realm?: string
   title?: string
   project?: string | null
   chatId?: number | null
@@ -204,6 +211,29 @@ export interface NewSession {
   claudeSessionId?: string | null
 }
 
+/**
+ * The sessions of `realm` in the database at `path`, read without writing: a gateway that is
+ * running keeps using the same file. A database the gateway has not opened since realms came
+ * holds sessions of the main realm alone.
+ */
+export function readSessions(path: string, realm: string): SessionRow[] {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    const columns = db.prepare('PRAGMA table_info(sessions)').all() as {
+      name: string
+    }[]
+    const realms = columns.some(column => column.name === 'realm')
+    if (!realms && realm !== MAIN_REALM) return []
+    return db
+      .prepare(
+        `SELECT * FROM sessions WHERE status != 'deleted'${realms ? ' AND realm = ?' : ''} ORDER BY last_activity_at DESC`,
+      )
+      .all(...(realms ? [realm] : [])) as unknown as SessionRow[]
+  } finally {
+    db.close()
+  }
+}
+
 /** All persistent gateway state. Everything here is a cache or a binding; tasks live in Linear. */
 export class Store {
   private readonly db: DatabaseSync
@@ -215,7 +245,13 @@ export class Store {
       'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;',
     )
     this.migrate()
-    // A turn cannot survive a restart of the gateway: one still running was cut short.
+  }
+
+  /**
+   * Records what a restart of the gateway cut short: a turn cannot survive it. Only the gateway
+   * calls this as it starts; a command run beside a running gateway shares the file.
+   */
+  recoverFromRestart(): void {
     this.db.exec(
       `UPDATE sessions SET status = 'idle', last_turn = 'interrupted', turn_status = '', turn_note = '',
          waiting_tasks = '' WHERE status = 'running';
@@ -269,11 +305,12 @@ export class Store {
   createSession(input: NewSession, now: number = Date.now()): SessionRow {
     const id = randomUUID()
     this.run(
-      `INSERT INTO sessions (id, kind, project, chat_id, thread_id, claude_session_id, title, pinned, model,
+      `INSERT INTO sessions (id, kind, realm, project, chat_id, thread_id, claude_session_id, title, pinned, model,
          effort, ultracode, cwd, task_id, linear_session_id, parent_id, created_at, last_activity_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.kind,
+      input.realm ?? MAIN_REALM,
       input.project ?? null,
       input.chatId ?? null,
       input.threadId ?? null,
@@ -339,9 +376,12 @@ export class Store {
     )
   }
 
-  listSessions(): SessionRow[] {
+  /** Open sessions, most recently active first: of one realm, or of all when none is named. */
+  listSessions(realm?: string): SessionRow[] {
     return this.all<SessionRow>(
-      `SELECT * FROM sessions WHERE status != 'deleted' ORDER BY last_activity_at DESC`,
+      `SELECT * FROM sessions WHERE status != 'deleted' AND (?1 IS NULL OR realm = ?1)
+       ORDER BY last_activity_at DESC`,
+      realm ?? null,
     )
   }
 
@@ -376,12 +416,29 @@ export class Store {
     this.run(`DELETE FROM messages WHERE session_id = ?`, id)
   }
 
-  renameProject(oldSlug: string, newSlug: string, newCwd: string): void {
+  /** Takes a session out of its chat: it keeps its history and loses its thread and message bindings. */
+  detachSession(id: string): void {
+    this.run(
+      `UPDATE sessions SET chat_id = NULL, thread_id = NULL WHERE id = ?`,
+      id,
+    )
+    this.run(`DELETE FROM messages WHERE session_id = ?`, id)
+  }
+
+  /** Points the sessions of a project of one realm at its new slug and folder. */
+  renameProject(
+    realm: string,
+    oldSlug: string,
+    newSlug: string,
+    newCwd: string,
+  ): void {
     // The Claude transcript is stored under the old directory name, so the session cannot be resumed.
     this.run(
-      `UPDATE sessions SET project = ?, cwd = ?, claude_session_id = NULL WHERE project = ? AND status != 'deleted'`,
+      `UPDATE sessions SET project = ?, cwd = ?, claude_session_id = NULL
+       WHERE realm = ? AND project = ? AND status != 'deleted'`,
       newSlug,
       newCwd,
+      realm,
       oldSlug,
     )
   }

@@ -1,6 +1,7 @@
-import { realpathSync } from 'node:fs'
-import { isAbsolute, sep } from 'node:path'
+import { sep } from 'node:path'
 
+import { plain, realWithin } from '../files.ts'
+import type { SessionKind } from '../store.ts'
 import { t } from '../texts.ts'
 
 /**
@@ -54,62 +55,6 @@ function leavesSandbox(input: Record<string, unknown>): boolean {
   return input.dangerouslyDisableSandbox === true
 }
 
-const SHELL_SYNTAX = /[;&|<>`$(){}\\\n]/
-/** A setup subcommand, optionally run in another folder with a single `-C <path>`. */
-const REPOSITORY_SETUP =
-  /^git\s+(?:-C\s+(\S+)\s+)?(?:init|clone|remote|worktree|push|branch|config)(?:\s|$)/
-/** Characters of a `-C` path the shell takes as they are: no `~`, quotes or globs to expand. */
-const PLAIN_PATH = /^[\w./@+-]+$/
-/** Options and settings through which git can be made to run another program. */
-const GIT_CODE_EXECUTION_OPTION =
-  /(^|\s)(-c|--config-env|--exec|--upload-pack|--receive-pack|--global|--system)(\s|=|$)/
-/** Settings are case-insensitive in git; options are not, and `-C` is not `-c`. */
-const GIT_CODE_EXECUTION_SETTING =
-  /ext::|core\.|alias\.|credential\.|\.helper|filter\.|hooksPath/i
-
-/** True when `path` is the project folder or lies inside it, symbolic links followed. */
-function insideProject(path: string, projectDir: string): boolean {
-  try {
-    const root = realpathSync(projectDir)
-    const target = realpathSync(path)
-    return target === root || target.startsWith(`${root}${sep}`)
-  } catch {
-    return false
-  }
-}
-
-/**
- * The sandbox protects `.git/config` and the `.git` folder itself, so the git commands
- * that set a repository up (init, clone, remote, worktree, push -u, local config) cannot
- * run inside it. They are routine and stay inside the project, so an executor may run
- * them without the owner — but only as one plain command: no chaining, no substitution,
- * and none of the options through which git executes other programs. `git -C <path>`
- * passes only with an absolute path inside `projectDir`: elsewhere it would act on a
- * repository that is not the project's.
- */
-export function isRepositorySetupCommand(
-  command: string,
-  projectDir?: string,
-): boolean {
-  const text = command.trim()
-  const match = REPOSITORY_SETUP.exec(text)
-  if (
-    !match ||
-    SHELL_SYNTAX.test(text) ||
-    GIT_CODE_EXECUTION_OPTION.test(text) ||
-    GIT_CODE_EXECUTION_SETTING.test(text)
-  )
-    return false
-  const folder = match[1]
-  if (folder === undefined) return true
-  return (
-    projectDir !== undefined &&
-    PLAIN_PATH.test(folder) &&
-    isAbsolute(folder) &&
-    insideProject(folder, projectDir)
-  )
-}
-
 /** Policy for the assistant profile. */
 export function classifyAssistantCall(
   toolName: string,
@@ -131,24 +76,89 @@ export function classifyAssistantCall(
 /**
  * Policy for the executor profile. With the sandbox switched off in the configuration,
  * the unix user boundary is the only guard, and shell commands are not held back.
- * `projectDir` is the folder of the session's project.
+ *
+ * A command outside the sandbox always waits for the owner, git included. Inside it git
+ * creates, clones, commits and pushes; only the settings of an existing repository
+ * (`.git/config`) and its hooks are closed. Outside it the executor user reaches the projects of
+ * every realm, and an agent can point git elsewhere from inside the sandbox (`commondir`,
+ * `objects/info/alternates`, links in `.git`): no command is safe there by its text alone.
  */
 export function classifyExecutorCall(
   toolName: string,
   input: Record<string, unknown> = {},
   sandbox = true,
-  projectDir?: string,
 ): Verdict {
   const mcp = mcpParts(toolName)
   if (mcp) return mcp.server === 'bridge' ? 'allow' : 'ask'
-  if (toolName === 'Bash') {
-    if (!sandbox || !leavesSandbox(input)) return 'allow'
-    return typeof input.command === 'string' &&
-      isRepositorySetupCommand(input.command, projectDir)
-      ? 'allow'
-      : 'ask'
-  }
+  if (toolName === 'Bash')
+    return sandbox && leavesSandbox(input) ? 'ask' : 'allow'
   return FILE_TOOLS.has(toolName) ? 'ask' : 'allow'
+}
+
+/** The file a file tool writes. */
+function writtenPath(input: Record<string, unknown>): string | undefined {
+  const path = input.file_path ?? input.notebook_path
+  return typeof path === 'string' ? path : undefined
+}
+
+/**
+ * True when `path` lies in one of `dirs` once links are followed, each only as far as the folder
+ * goes: the agent writes the path and its links, and following them anywhere could hold the
+ * gateway's only thread for as long as it takes. A path that cannot be followed so lies nowhere.
+ */
+const insideAny = (path: string, dirs: readonly string[]): boolean =>
+  dirs.some(dir => realWithin(path, dir) !== undefined)
+
+/**
+ * Where an agent writes files without the gateway holding them back. `working`: the folders of
+ * the session, compared once links are followed. `own`: folders of Claude Code itself (plans,
+ * the executor's memory), which only Claude Code writes, so no agent puts a link there; they are
+ * compared as written, because the gateway may not look into the executor's settings, and a `*`
+ * part stands for any one part.
+ */
+export interface WritableDirs {
+  working: readonly string[]
+  own: readonly string[]
+}
+
+/** True when the plain path `path` lies in `dir`, where a `*` part of `dir` stands for any one part. */
+function withinPattern(path: string, dir: string): boolean {
+  const parts = path.split(sep)
+  const wanted = dir.split(sep)
+  return (
+    parts.length >= wanted.length &&
+    wanted.every((part, index) =>
+      part === '*' ? parts[index] !== '' : part === parts[index],
+    )
+  )
+}
+
+/**
+ * Whether a call goes to `canUseTool` whatever Claude Code's own rules say. A skill approves the
+ * tools listed in its `allowed-tools` for the rest of the session, and Claude Code then runs
+ * such a call without asking: the gateway's hook (see `buildOptions`) holds back every call that
+ * this policy keeps for the owner. A file tool is held back for a path outside `dirs`, where
+ * Claude Code holds it back itself.
+ */
+export function holdsBack(
+  kind: SessionKind,
+  toolName: string,
+  input: Record<string, unknown>,
+  dirs: WritableDirs,
+  sandbox: boolean,
+): boolean {
+  if (FILE_TOOLS.has(toolName)) {
+    const path = writtenPath(input)
+    if (path === undefined) return true
+    if (plain(path) && dirs.own.some(dir => withinPattern(path, dir)))
+      return false
+    return !insideAny(path, dirs.working)
+  }
+  const verdict =
+    kind === 'assistant'
+      ? classifyAssistantCall(toolName, input)
+      : classifyExecutorCall(toolName, input, sandbox)
+  return verdict === 'ask'
 }
 
 const PREVIEW_LIMIT = 900

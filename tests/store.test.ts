@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import { Store } from '../src/store.ts'
+import { readSessions, Store } from '../src/store.ts'
 
 const CHAT = 111_000_111
 const DAY = 86_400_000
@@ -131,6 +132,12 @@ test('a turn running at a restart of the gateway is recorded as interrupted', ()
   before.close()
 
   const after = new Store(path)
+  assert.equal(
+    after.getSession(session.id)?.status,
+    'running',
+    'opening the file beside a running gateway changes nothing',
+  )
+  after.recoverFromRestart()
   const cut = after.getSession(session.id)
   assert.equal(cut?.status, 'idle')
   assert.equal(cut.last_turn, 'interrupted')
@@ -153,12 +160,58 @@ test('renaming a project repoints its sessions and drops their transcripts', () 
     project: 'tmp-idea',
     claudeSessionId: 'abc',
   })
-  store.renameProject('tmp-idea', 'shop', '/w/shop')
+  // A project of another realm may carry the same slug.
+  const namesake = store.createSession({
+    kind: 'executor',
+    realm: '2',
+    cwd: '/r/tmp-idea',
+    project: 'tmp-idea',
+    claudeSessionId: 'def',
+  })
+  store.renameProject('main', 'tmp-idea', 'shop', '/w/shop')
   const renamed = store.getSession(session.id)
   assert.ok(renamed)
   assert.equal(renamed.project, 'shop')
   assert.equal(renamed.cwd, '/w/shop')
   assert.equal(renamed.claude_session_id, null)
+  assert.equal(store.getSession(namesake.id)?.cwd, '/r/tmp-idea')
+})
+
+test('a session belongs to one realm, the main one unless another is named', () => {
+  const store = new Store(':memory:')
+  const main = store.createSession({ kind: 'assistant', cwd: '/home' })
+  const other = store.createSession({
+    kind: 'assistant',
+    realm: '2',
+    cwd: '/realms/2/home',
+  })
+  assert.equal(main.realm, 'main')
+  assert.deepEqual(
+    store.listSessions('2').map(session => session.id),
+    [other.id],
+  )
+  assert.equal(store.listSessions().length, 2)
+})
+
+test('a detached session leaves its chat and loses its message bindings', () => {
+  const store = new Store(':memory:')
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: '/home',
+    chatId: 5,
+    threadId: 7,
+  })
+  store.bindMessage({
+    chat_id: 5,
+    message_id: 1,
+    session_id: session.id,
+    role: 'assistant',
+    claude_uuid: null,
+  })
+  store.detachSession(session.id)
+  assert.equal(store.findSessionByThread(5, 7), undefined)
+  assert.equal(store.findMessage(5, 1), undefined)
+  assert.equal(store.getSession(session.id)?.chat_id, null)
 })
 
 test('the task cache keeps run history across syncs and drops tasks that are gone', () => {
@@ -214,4 +267,31 @@ test('a session keeps its last answer and how its last turn ended', () => {
   assert.ok(updated)
   assert.equal(updated.last_text, 'Done. Deploy now?')
   assert.equal(updated.last_turn, 'ok')
+})
+
+test('sessions are read without writing, from a database of before realms too', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'assistant-store-')), 'state.db')
+  const store = new Store(path)
+  const running = store.createSession({ kind: 'assistant', cwd: '/home' })
+  store.updateSession(running.id, { status: 'running' })
+  store.createSession({ kind: 'assistant', cwd: '/home', realm: '2' })
+  assert.deepEqual(
+    readSessions(path, 'main').map(session => [session.id, session.status]),
+    [[running.id, 'running']],
+  )
+  assert.equal(store.getSession(running.id)?.status, 'running')
+  store.close()
+
+  const old = join(mkdtempSync(join(tmpdir(), 'assistant-store-')), 'state.db')
+  const db = new DatabaseSync(old)
+  db.exec(
+    `CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT, last_activity_at INTEGER);
+     INSERT INTO sessions VALUES ('a', 'idle', 1), ('b', 'deleted', 2);`,
+  )
+  db.close()
+  assert.deepEqual(
+    readSessions(old, 'main').map(session => session.id),
+    ['a'],
+  )
+  assert.deepEqual(readSessions(old, '2'), [])
 })

@@ -1,4 +1,3 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
@@ -15,6 +14,7 @@ import {
 } from 'imapflow'
 import { z } from 'zod'
 
+import { folderInside, writeInside } from './files.ts'
 import { logger } from './log.ts'
 import { performUnsubscribe, pickUnsubscribe } from './unsubscribe.ts'
 
@@ -525,9 +525,14 @@ async function findTrash(client: ImapFlow): Promise<string> {
 }
 
 /** A fresh MCP server over the account; one per agent process, since a server serves one client. */
+/**
+ * `inboxRoot` is the folder the inbox is checked against, see `inboxRoot` in `files.ts`; without
+ * one, messages are not saved.
+ */
 export function mailServer(
   account: MailAccount,
   inboxDir: string,
+  inboxRoot: string | undefined,
 ): McpServerConfig {
   const mailbox = new Mailbox(account)
 
@@ -650,10 +655,18 @@ export function mailServer(
                 ? [`Attachments: ${attachments.join('; ')}`]
                 : []),
             ]
-            const dir = join(inboxDir, 'mail')
-            mkdirSync(dir, { recursive: true })
+            // The assistant writes in the inbox, so a link put in place of its mail folder must
+            // still lead into the folder that holds the inbox.
+            const dir =
+              inboxRoot === undefined
+                ? undefined
+                : folderInside(join(inboxDir, 'mail'), inboxRoot)
+            if (dir === undefined || inboxRoot === undefined)
+              throw new Error(
+                `${inboxDir}/mail leads out of the workspace and the home folder`,
+              )
             const path = join(dir, `${safeName(folder)}-${String(uid)}.txt`)
-            writeFileSync(path, `${header.join('\n')}\n\n${body}\n`)
+            writeInside(path, inboxRoot, `${header.join('\n')}\n\n${body}\n`)
             return json({
               ...summary,
               path,

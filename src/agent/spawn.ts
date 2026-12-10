@@ -1,10 +1,12 @@
 import { type ChildProcess, spawn } from 'node:child_process'
+import { closeSync } from 'node:fs'
 
 import type {
   SpawnedProcess,
   SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk'
 
+import { openFolderStrict } from '../files.ts'
 import { logger } from '../log.ts'
 
 const log = logger('spawn')
@@ -33,6 +35,28 @@ function sudo(
 }
 
 /**
+ * Starts a child in the folder `cwd`, a path whose links are followed already. On Linux the
+ * folder is opened first, one folder at a time and never through a link, and the child enters
+ * it through the open folder: a folder on the way that an agent swaps for a link after the
+ * gateway checked the path leads the child nowhere else. The child enters its folder before it
+ * starts its program, while the open folder is still there; the program never sees it. A program
+ * that follows the path of its folder once more can still land elsewhere: Claude Code does, and
+ * `buildOptions` checks where it landed.
+ */
+export function spawnIn(
+  cwd: string | undefined,
+  start: (cwd: string | undefined) => ChildProcess,
+): ChildProcess {
+  if (cwd === undefined || process.platform !== 'linux') return start(cwd)
+  const folder = openFolderStrict(cwd, false)
+  try {
+    return start(folder.path)
+  } finally {
+    closeSync(folder.fd)
+  }
+}
+
+/**
  * Returns the SDK spawn hook that starts Claude Code as another unix user.
  * The child gets its own process group so that the whole tree can be signalled as that user:
  * the gateway itself is not allowed to signal processes of the executor user.
@@ -42,12 +66,14 @@ export function spawnAsUser(
   launcher: string,
 ): (options: SpawnOptions) => SpawnedProcess {
   return options => {
-    const child = sudo(user, launcher, [options.command, ...options.args], {
-      cwd: options.cwd,
-      env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
-    })
+    const child = spawnIn(options.cwd, cwd =>
+      sudo(user, launcher, [options.command, ...options.args], {
+        cwd,
+        env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: true,
+      }),
+    )
     child.stdin?.write(`${encodeEnvironment(options.env)}\n`)
     child.stderr?.on('data', (chunk: Buffer) => {
       log.debug('executor stderr', {
@@ -103,4 +129,51 @@ export function spawnAsUser(
         void child.off(event, listener),
     } as SpawnedProcess
   }
+}
+
+/** Characters of the output of `runAsUser` that are kept. */
+const OUTPUT_KEPT = 16 * 1024
+
+/**
+ * Runs a command as another unix user through the launcher and gives its output, or fails with
+ * it. `env` reaches the command the way it reaches Claude Code, through stdin; `timeout` ends a
+ * command that hangs.
+ */
+export function runAsUser(
+  user: string,
+  launcher: string,
+  command: string[],
+  options: {
+    env?: Record<string, string | undefined>
+    cwd?: string
+    timeout?: number
+  } = {},
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = sudo(user, launcher, command, {
+      cwd: options.cwd,
+      env: { PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: options.timeout,
+    })
+    // Only the end of the output is kept: a command can print without end.
+    let output = ''
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString()).slice(-OUTPUT_KEPT)
+    }
+    child.stdout?.on('data', keep)
+    child.stderr?.on('data', keep)
+    child.on('error', reject)
+    child.on('exit', (code, signal) => {
+      if (code === 0) resolve(output.trim())
+      else
+        reject(
+          new Error(
+            output.trim() ||
+              (signal ? `stopped by ${signal}` : `exit code ${String(code)}`),
+          ),
+        )
+    })
+    child.stdin?.end(`${encodeEnvironment(options.env ?? {})}\n`)
+  })
 }

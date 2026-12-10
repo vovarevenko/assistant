@@ -23,6 +23,9 @@ node_modules/
 # Local runtime data: state, transcripts, the home repository, the workspace
 .data/
 
+# What Claude Code writes into the folder an executor takes its project settings from.
+deploy/project-settings/.claude/
+
 # Instructions for agents that work on this repository; the assistant reads them on the
 # server when it changes itself. Tracked even where a global git ignore hides them.
 !AGENTS.md

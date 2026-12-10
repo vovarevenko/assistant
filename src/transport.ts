@@ -43,5 +43,16 @@ export interface Transport {
   ): Promise<void>
   /** Shows or updates an ephemeral draft of the answer being generated. */
   draft(target: ChatTarget, draftId: number, markdown: string): Promise<void>
-  sendFile(target: ChatTarget, path: string, caption?: string): Promise<number>
+  /** Sends a file read beforehand: a path read again later could lead elsewhere by then. */
+  sendFile(
+    target: ChatTarget,
+    file: OutgoingFile,
+    caption?: string,
+  ): Promise<number>
+}
+
+/** A file to send: its name and its bytes. */
+export interface OutgoingFile {
+  name: string
+  bytes: Uint8Array
 }

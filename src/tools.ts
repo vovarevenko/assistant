@@ -1,5 +1,4 @@
-import { existsSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { basename } from 'node:path'
 
 import {
   createSdkMcpServer,
@@ -27,12 +26,13 @@ import type { Tasks } from './tasks.ts'
  * behaviour and belongs to `prompts/`.
  */
 
+/** What the tools of a session work with: the home, the projects and the deploys of its realm. */
 export interface ToolDeps {
   sessions: Sessions
   home: Home
   projects: Projects
   deployer: Deployer
-  /** Absent when Linear is not connected. */
+  /** Absent when Linear is not connected, and in every realm but the main one. */
   tasks?: Tasks
 }
 
@@ -51,6 +51,21 @@ interface ToolResult {
 }
 
 /** Wraps a handler: its string is the tool result, its exception is a tool error the model can read. */
+/**
+ * A text the assistant gives an executor, refused when Claude Code would take it for one of its
+ * commands. A built-in command such as `/compact` runs before the gateway can tell which folder
+ * the process started in, and the assistant would choose the moment its process starts. The
+ * owner's own commands go to the executor as written.
+ */
+export function toExecutor(text: string): string {
+  // A first word with another slash in it, a path, is a prompt to Claude Code.
+  if (/^\s*\/[^\s/]+(?:\s|$)/u.test(text))
+    throw new Error(
+      'A text for an executor must not start with a slash and a name: Claude Code would run it as a command. Put the request into words.',
+    )
+  return text
+}
+
 function reply<Args>(
   handler: (args: Args) => Promise<string> | string,
 ): (args: Args) => Promise<ToolResult> {
@@ -369,11 +384,11 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
       'Send a file to the owner into the thread of this session. Absolute path, up to 50 MB.',
       { path: z.string(), caption: z.string().optional() },
       reply(async ({ path, caption }) => {
-        if (!isAbsolute(path) || !existsSync(path)) {
-          throw new Error(`File not found: ${path}`)
-        }
+        // A file closed to the session is not found either: the answer must not tell them apart.
+        const file = deps.sessions.readable(session, path)
+        if (file === undefined) throw new Error(`File not found: ${path}`)
         const current = deps.sessions
-          .list()
+          .list(session.realm)
           .find(candidate => candidate.id === session.id)
         const target = current ? deps.sessions.target(current) : undefined
         if (!target) {
@@ -381,7 +396,11 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
             'A background session has no thread: put the file path into the report',
           )
         }
-        await deps.sessions.sendFile(target, path, caption)
+        await deps.sessions.sendFile(
+          target,
+          { name: basename(file.path), bytes: file.bytes },
+          caption,
+        )
         return 'File sent.'
       }),
     ),
@@ -412,10 +431,11 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
 
 function assistantTools(deps: ToolDeps, session: SessionRow) {
   const { sessions, projects, home } = deps
-  const chatId = session.chat_id ?? undefined
+  // Every other session a tool names or lists is one of the same realm.
+  const { realm } = session
   const parentOf = (row: SessionRow) =>
     row.parent_id
-      ? sessions.list().find(candidate => candidate.id === row.parent_id)
+      ? sessions.list(realm).find(candidate => candidate.id === row.parent_id)
       : undefined
 
   const tools = [
@@ -445,7 +465,12 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           .string()
           .optional()
           .describe('Notes for the card: what the project is, how it is run'),
-        repo: z.string().optional().describe('Git repository URL, if any'),
+        repo: z
+          .string()
+          .optional()
+          .describe(
+            'https URL of the git repository, if any: the gateway clones it into the empty project folder before the first executor starts',
+          ),
       },
       reply(async ({ slug, title, draft, notes, repo }) => {
         const card = projects.create({
@@ -455,13 +480,13 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           notes,
           repo,
         })
-        if (!draft) await sessions.ensureProjectThread(card, chatId)
+        if (!draft) await sessions.ensureProjectThread(card, session)
         return `Project "${card.title}" created. Folder: ${card.dir}. Card: projects/${card.slug}.md`
       }),
     ),
     tool(
       'project_rename',
-      'Rename a project: its folder, card and thread. With `activate`, a draft becomes a regular project.',
+      'Rename a project: its folder, card and thread. With `activate`, a draft becomes a regular project. With the same slug only the title changes, and an active project whose thread was deleted gets a new one.',
       {
         slug: z.string(),
         new_slug: z.string(),
@@ -478,9 +503,9 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           status: activate ? ('active' as const) : found.status,
         }
         projects.save(card)
-        if (slug !== newSlug) await sessions.projectRenamed(slug, card)
+        if (slug !== newSlug) await sessions.projectRenamed(realm, slug, card)
         if (card.status === 'active') {
-          await sessions.ensureProjectThread(card, chatId)
+          await sessions.ensureProjectThread(card, session)
         }
         return `The project is now "${card.title}" (${card.slug}), folder ${card.dir}.`
       }),
@@ -492,7 +517,12 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         slug: z.string(),
         title: z.string().optional(),
         status: z.enum(['draft', 'active', 'archived']).optional(),
-        repo: z.string().optional(),
+        repo: z
+          .string()
+          .optional()
+          .describe(
+            'https URL of the git repository, if any: the gateway clones it into the empty project folder before the first executor starts',
+          ),
         model: z
           .string()
           .optional()
@@ -560,6 +590,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       reply(async input => {
         const started = await sessions.startExecutor({
           ...input,
+          brief: toExecutor(input.brief),
           origin: 'assistant',
           parent: session,
         })
@@ -574,7 +605,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         await deps.tasks?.sync().catch(() => undefined)
         const now = Date.now()
         const cards = sessions
-          .list()
+          .list(realm)
           .filter(other => other.id !== session.id)
           .map(other =>
             sessionCard(
@@ -594,7 +625,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       'One session in full: the same fields as session_list and the whole last answer.',
       { session: z.string().describe('Short id of the session') },
       reply(({ session: ref }) => {
-        const target = sessions.resolve(ref)
+        const target = sessions.resolve(ref, realm)
         return sessionCard(
           target,
           sessions.activity(target),
@@ -613,12 +644,13 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         message: z.string().min(1),
       },
       reply(({ session: ref, message }) => {
-        const target = sessions.resolve(ref)
+        const target = sessions.resolve(ref, realm)
         if (target.id === session.id) {
           throw new Error('This is the current session')
         }
+        const text = target.kind === 'executor' ? toExecutor(message) : message
         sessions.adopt(target.id, session.id)
-        sessions.dispatch(target, { text: message, origin: 'assistant' })
+        sessions.dispatch(target, { text, origin: 'assistant' })
         return `Message passed to "${target.title}".`
       }),
     ),
@@ -627,7 +659,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       'Stop the running turn of another session. The session stays open.',
       { session: z.string() },
       reply(async ({ session: ref }) => {
-        const target = sessions.resolve(ref)
+        const target = sessions.resolve(ref, realm)
         const stopped = await sessions.interrupt(target.id)
         return stopped
           ? `Stopping "${target.title}".`
@@ -639,7 +671,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       'Delete sessions together with their threads and messages in Telegram.',
       { sessions: z.array(z.string()).min(1) },
       reply(async ({ sessions: refs }) => {
-        const targets = refs.map(ref => sessions.resolve(ref))
+        const targets = refs.map(ref => sessions.resolve(ref, realm))
         if (targets.some(target => target.id === session.id)) {
           throw new Error(
             'The owner deletes the current session with /delete in its thread',
@@ -654,7 +686,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       'Exempt a session from deletion by age, or lift the exemption.',
       { session: z.string(), pinned: z.boolean() },
       reply(({ session: ref, pinned }) => {
-        const target = sessions.resolve(ref)
+        const target = sessions.resolve(ref, realm)
         sessions.setPinned(target.id, pinned)
         return pinned
           ? `"${target.title}" will not be deleted by age.`
