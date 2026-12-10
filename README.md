@@ -552,18 +552,23 @@ sudo rm -rf /var/lib/assistant/realms/2 /srv/realms/2 /tmp/assistant-2 /tmp/exec
 
 ### 2. Файл ключа на сервере
 
-С вашего компьютера:
+Браузер сохранил ключ на ваш компьютер, обычно в папку «Загрузки», под именем вида `AuthKey_ABC123DEFG.p8`. На сервер он переносится в два шага.
+
+**Шаг 1, на вашем компьютере** (не на сервере). Команда копирует файл в домашнюю папку вашего пользователя на сервере и называет его там `musickit.p8`. Если файл лежит не в «Загрузках», укажите его настоящий путь.
 
 ```bash
-scp AuthKey_*.p8 ADMIN_USER@SERVER_IP:musickit.p8
+scp ~/Downloads/AuthKey_ABC123DEFG.p8 ADMIN_USER@SERVER_IP:musickit.p8
 ```
 
-На сервере:
+**Шаг 2, на сервере** (`ssh ADMIN_USER@SERVER_IP`). Первая команда кладёт файл на постоянное место: `install` копирует его и сразу делает владельцем пользователя `assistant`, а права — `600`, чтобы файл читал только шлюз. Вторая удаляет промежуточную копию, третья показывает результат.
 
 ```bash
 sudo install -o assistant -g assistant -m 600 ~/musickit.p8 /var/lib/assistant/musickit.p8
 rm ~/musickit.p8
+sudo ls -l /var/lib/assistant/musickit.p8
 ```
+
+В выводе последней команды должно быть `-rw------- 1 assistant assistant`.
 
 Файл читает только шлюз: владелец `assistant`, права `600`. Агентам всех контуров он закрыт песочницей и запретами Claude Code. Путь к файлу модель видит в описании песочницы, поэтому имя у файла нейтральное, без Key ID и имён. В бэкап файл попадает сам (`ctl backup`, см. [docs/backup.md](docs/backup.md)).
 
