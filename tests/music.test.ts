@@ -128,6 +128,9 @@ test('the gateway keeps its developer token for hours and signs a new one before
   now += 1000 * (lifetime - 30 * 60)
   assert.notEqual(tokens.api(), first, 'a token near its end is replaced')
 
+  // The tokens are dated a minute back against a clock slightly ahead of Apple's.
+  assert.equal(Number(jwt.payload.iat), 1_700_000_000 - 60)
+
   const page = decode(tokens.page())
   assert.ok(verifies(page, publicKey))
   // The sign-in window of Apple works from its own address: a token bound to the gateway's

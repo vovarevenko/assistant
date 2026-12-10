@@ -28,6 +28,8 @@ const RENEW_MARGIN_SECONDS = 3600
  * of the gateway fails there with "Unauthorized".
  */
 export const PAGE_TOKEN_SECONDS = 3600
+/** Tokens are dated a little back, so that a clock slightly ahead of Apple's does not void them. */
+const CLOCK_SKEW_SECONDS = 60
 
 /** Where the administrator of the server reads how to set the key up. */
 const SETUP_HINT =
@@ -147,7 +149,10 @@ export class DeveloperTokens {
         keyId: this.key.keyId,
         privateKey: this.privateKey,
       },
-      options,
+      {
+        issuedAt: options.issuedAt - CLOCK_SKEW_SECONDS,
+        seconds: options.seconds + CLOCK_SKEW_SECONDS,
+      },
     )
   }
 
