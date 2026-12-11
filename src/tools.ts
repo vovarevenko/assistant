@@ -291,7 +291,7 @@ const STATUS_DESCRIPTION =
 const STATUS_FIELD = z
   .enum(['done', 'question', 'waiting'])
   .describe(
-    'done — nothing in this session waits and nothing is asked; question — the owner has to answer or decide; waiting — the work is not finished and waits for something else',
+    'done — nothing in this session waits and nothing is asked, not even a message of the owner here; question — the owner has to answer, decide or send something into this session (answers, a file, a result); waiting — the work is not finished and waits for something else',
   )
 const NOTE_FIELD = z
   .string()
