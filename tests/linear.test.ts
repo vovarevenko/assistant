@@ -7,12 +7,21 @@ import { test } from 'node:test'
 import type { Config } from '../src/config.ts'
 import { type HttpTracker, startHttp } from '../src/http.ts'
 import { Limits } from '../src/limits.ts'
+import type { LinearApi } from '../src/linear/api.ts'
 import { forgetRemovedRealms, LinearAuth } from '../src/linear/auth.ts'
 import { linearPath, linearRoute, linearUrl } from '../src/linear/paths.ts'
+import type { Projects } from '../src/projects.ts'
 import { createRealm, Realms } from '../src/realms.ts'
-import type { AgentSessionEvent, TickResult } from '../src/runner.ts'
-import type { Sessions } from '../src/sessions/service.ts'
+import {
+  type AgentSessionEvent,
+  TaskRunner,
+  type TickResult,
+} from '../src/runner.ts'
+import type { TurnOutcome } from '../src/sessions/live.ts'
+import type { Sessions, TurnListener } from '../src/sessions/service.ts'
 import { Store, type TaskRow } from '../src/store.ts'
+import { Tasks } from '../src/tasks.ts'
+import { sessionCard } from '../src/tools.ts'
 import { BackgroundWork, type RealmRunner, Trackers } from '../src/trackers.ts'
 import { OTHER_REALM_ID, testConfig, testConfigs } from './helpers.ts'
 
@@ -389,4 +398,94 @@ test('idle tasks of the realms take turns on the spare capacity, one at a time',
   week(99)
   await work.tick(now + 5)
   assert.deepEqual(started, [])
+})
+
+test('a reported run frees its session though a repeating task stays open', async () => {
+  const config = testConfig()
+  const store = new Store(':memory:')
+  let listener: TurnListener | undefined
+  const sessions = {
+    onTurnEnd: (added: TurnListener) => {
+      listener = added
+    },
+    takeReport: () => undefined,
+    notify: () => Promise.resolve(),
+  } as unknown as Sessions
+  const api = {
+    createComment: () => Promise.resolve(),
+  } as unknown as LinearApi
+  const projects = {} as unknown as Projects
+  const tasks = new Tasks({ config, store, api, projects })
+  const rescheduled: string[] = []
+  tasks.saveMeta = (task, meta, state) => {
+    rescheduled.push(`${meta.repeat ?? ''} ${state ?? ''}`)
+    return Promise.resolve(task)
+  }
+  const runner = new TaskRunner({
+    config,
+    store,
+    tasks,
+    api,
+    sessions,
+    limits: new Limits(store),
+    projects,
+  })
+  assert.equal(runner.realm, 'main')
+  const task = store.upsertTask({
+    realm: 'main',
+    id: 'issue-1',
+    identifier: 'A-1',
+    title: 'Daily digest',
+    url: 'https://linear.app/x/issue/A-1',
+    description:
+      '```assistant\nrun: scheduled\nat: 2026-12-10 09:00\nrepeat: 1d\n```',
+    state_type: 'started',
+    team_id: 'team',
+    due_date: null,
+    linear_project_id: null,
+    updated_at: '2026-12-10T09:00:00.000Z',
+  })
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: '/home',
+    chatId: 5,
+    threadId: 7,
+    taskId: task.id,
+  })
+  store.updateSession(session.id, { last_turn: 'ok', turn_status: 'done' })
+  const idle = {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  }
+  const card = () => {
+    const row = store.getSession(session.id)
+    assert.ok(row)
+    return sessionCard(row, idle, tasks, 100, Date.now())
+  }
+  assert.match(
+    card(),
+    /repeats every 1d; the run of this session is not reported yet/,
+  )
+
+  const outcome: TurnOutcome = {
+    ok: true,
+    interrupted: false,
+    text: 'Digest sent.',
+    claudeUuid: null,
+    durationMs: 1,
+    inputs: [{ text: 'brief', origin: 'scheduler' }],
+    neverStarted: false,
+    historyNotice: false,
+  }
+  assert.ok(listener)
+  await listener(session, outcome)
+  assert.deepEqual(rescheduled, ['1d todo'], 'the task waits for its next run')
+  assert.equal(store.getSession(session.id)?.task_run, 'done')
+  assert.match(
+    card(),
+    /the run of this session is reported done, the task now waits for its next run and does not hold this session/,
+  )
 })

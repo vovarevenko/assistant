@@ -183,6 +183,25 @@ function statusLine(session: SessionRow, tasks: Tasks | undefined): string {
   }
 }
 
+/**
+ * Whether the run of its task that this session did is over. A repeating task stays open
+ * between runs, so its state alone would keep every session of every run.
+ */
+function taskRunLine(session: SessionRow, task: TaskRow): string {
+  const { repeat } = parseTask(task.description).meta
+  const repeating = repeat ? `; repeats every ${repeat}` : ''
+  switch (session.task_run) {
+    case 'done':
+      return `${repeating}; the run of this session is reported done${repeat ? ', the task now waits for its next run and does not hold this session' : ''}`
+    case 'blocked':
+      return `${repeating}; the run of this session is reported blocked: it waits for the owner`
+    case 'failed':
+      return `${repeating}; the run of this session is reported failed`
+    default:
+      return `${repeating}; the run of this session is not reported yet`
+  }
+}
+
 /** Who started the session and whether it took the last report in. */
 function parentLine(
   session: SessionRow,
@@ -237,7 +256,7 @@ export function sessionCard(
       ?.list()
       .find(candidate => candidate.id === session.task_id)
     task = row
-      ? `task ${row.identifier} "${row.title}", state ${row.state_type}${row.running ? ', running' : ''}`
+      ? `task ${row.identifier} "${row.title}", state ${row.state_type}${row.running ? ', running' : ''}${taskRunLine(session, row)}`
       : 'task closed or no longer delegated to the assistant'
   }
   // Sessions that finished turns before full answers were kept have only the short preview.

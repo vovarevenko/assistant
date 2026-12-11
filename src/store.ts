@@ -57,6 +57,12 @@ export interface SessionRow {
    * `accepted` — the parent finished a turn on it; empty when the last turn was not reported.
    */
   handoff: string
+  /**
+   * How the run of the session's tracker task was reported: `done`, `blocked` or `failed`;
+   * empty while it is not. A repeating task stays open after a run, so only this tells that
+   * the run of this session is over.
+   */
+  task_run: string
   created_at: number
   last_activity_at: number
 }
@@ -189,6 +195,14 @@ const MIGRATIONS: string[] = [
   DROP TABLE tasks;
   ALTER TABLE tasks_by_realm RENAME TO tasks;
   `,
+  // Sessions of earlier runs take the last reported outcome of their task when it came after them.
+  `
+  ALTER TABLE sessions ADD COLUMN task_run TEXT NOT NULL DEFAULT '';
+  UPDATE sessions SET task_run = COALESCE((SELECT last_outcome FROM tasks
+      WHERE tasks.realm = sessions.realm AND tasks.id = sessions.task_id
+        AND tasks.last_run_at >= sessions.created_at), '')
+    WHERE task_id IS NOT NULL AND last_turn != '';
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -214,6 +228,7 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'waiting_tasks',
   'last_request',
   'handoff',
+  'task_run',
   'last_activity_at',
 ])
 

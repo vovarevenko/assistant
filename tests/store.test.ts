@@ -313,6 +313,7 @@ test('tasks cached before realms had trackers belong to the main realm', () => {
     );
     INSERT INTO tasks (id, identifier, title, url, state_type, team_id, updated_at, last_run_at, last_outcome)
       VALUES ('1', 'A-1', 'Old', 'https://linear.app/x/issue/A-1', 'unstarted', 'team', '2026-12-08', 7, 'done');
+    ALTER TABLE sessions DROP COLUMN task_run;
     PRAGMA user_version = 6;
   `)
   db.close()
@@ -322,6 +323,41 @@ test('tasks cached before realms had trackers belong to the main realm', () => {
   assert.equal(row.last_run_at, 7)
   assert.equal(row.last_outcome, 'done')
   assert.deepEqual(after.listTasks('2'), [])
+  after.close()
+})
+
+test('sessions of earlier task runs learn how their run was reported', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-store-'))
+  const path = join(dir, 'assistant.db')
+  const before = new Store(path)
+  before.upsertTask(task('1', 'A-1'))
+  before.markTaskRun('main', '1', 'done', 2_000)
+  const session = (taskId: string, createdAt: number, lastTurn = 'ok') => {
+    const row = before.createSession(
+      { kind: 'assistant', cwd: '/home', taskId },
+      createdAt,
+    )
+    before.updateSession(row.id, { last_turn: lastTurn })
+    return row.id
+  }
+  const reported = session('1', 1_000)
+  const later = session('1', 3_000)
+  const unfinished = session('1', 1_000, '')
+  const gone = session('9', 1_000)
+  before.close()
+  // Back to the version before sessions remembered their run.
+  const db = new DatabaseSync(path)
+  db.exec(`
+    ALTER TABLE sessions DROP COLUMN task_run;
+    PRAGMA user_version = 7;
+  `)
+  db.close()
+  const after = new Store(path)
+  const run = (id: string) => after.getSession(id)?.task_run
+  assert.equal(run(reported), 'done')
+  assert.equal(run(later), '', 'a run started after the last report')
+  assert.equal(run(unfinished), '', 'a session without a finished turn')
+  assert.equal(run(gone), '', 'a task no longer in the cache')
   after.close()
 })
 

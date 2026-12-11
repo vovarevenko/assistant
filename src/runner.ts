@@ -383,6 +383,8 @@ export class TaskRunner {
         })
 
     store.markTaskRun(this.realm, task.id, report.status)
+    // A repeating task stays open: the session itself remembers that its run is over.
+    store.updateSession(session.id, { task_run: report.status })
     if (report.status === 'done') {
       const next: TaskMeta | undefined = nextRun(
         meta,
