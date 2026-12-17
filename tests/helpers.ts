@@ -11,6 +11,13 @@ import {
 import { createRealm, type Realm, Realms } from '../src/realms.ts'
 import type { ChatTarget, SendOptions, Transport } from '../src/transport.ts'
 
+// The gateway follows the settings files git and ssh take from its environment, so a session
+// that runs the tests with its own (a proxy in `GIT_SSH_COMMAND`, `GIT_CONFIG_*` pairs) would
+// see every project refused. Tests that need such settings set them themselves.
+for (const name of Object.keys(process.env))
+  if (/^GIT_(?:CONFIG|SSH)/u.test(name))
+    Reflect.deleteProperty(process.env, name)
+
 /** Telegram ids used in tests; privacy tests assert that they never reach a prompt. */
 export const PRIMARY_ID = 111_000_111
 export const SECOND_ID = 222_000_222
