@@ -11,6 +11,7 @@ import { logger } from './log.ts'
 import { MusicAccounts } from './music/accounts.ts'
 import { AppleMusic } from './music/api.ts'
 import { DeveloperTokens } from './music/developer.ts'
+import { Outbox, startOutboxes } from './outbox.ts'
 import { Realms } from './realms.ts'
 import { startScheduler } from './scheduler.ts'
 import { Sessions } from './sessions/service.ts'
@@ -198,12 +199,26 @@ async function main(): Promise<void> {
     trackers,
   })
 
+  // Local programs leave plain text for the threads of sessions in the outbox of their realm.
+  const stopOutboxes = startOutboxes(
+    realms.all.map(
+      realm =>
+        new Outbox({
+          realm: realm.key,
+          workspace: realm.config.paths.workspace,
+          sessions,
+          transport,
+        }),
+    ),
+  )
+
   let stopping = false
   const shutdown = (signal: string) => {
     if (stopping) return
     stopping = true
     log.info('shutting down', { signal })
     stopScheduler()
+    stopOutboxes()
     sessions.shutdown()
     http.close()
     void bot

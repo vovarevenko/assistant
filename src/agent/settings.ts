@@ -2,6 +2,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import type { Config } from '../config.ts'
+import { writableOutbox } from '../outbox.ts'
 import type { SessionKind } from '../store.ts'
 
 /**
@@ -165,7 +166,8 @@ export function executorSettings(config: Config): Record<string, unknown> {
         ...codeRules(config),
       ],
     },
-    // Writing is limited to the session's working directory, which the sandbox allows by default.
-    sandbox: sandbox(config, [], closed),
+    // Writing is limited to the session's working directory, which the sandbox allows by default,
+    // and the outbox, where a project's own commands leave messages for the owner's threads.
+    sandbox: sandbox(config, writableOutbox(config), closed),
   }
 }

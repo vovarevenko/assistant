@@ -95,6 +95,7 @@ export class TelegramTransport implements Transport {
     markdown: string,
     options: SendOptions = {},
   ): Promise<number[]> {
+    if (options.plain) return this.sendPlain(target, markdown, options)
     const ids: number[] = []
     const parts = splitText(markdown, RICH_LIMIT)
     for (const [index, part] of parts.entries()) {
@@ -126,6 +127,27 @@ export class TelegramTransport implements Transport {
           ids.push(message.message_id)
         }
       }
+    }
+    return ids
+  }
+
+  /** Sends text as it is, in plain messages: no Markdown is parsed, no character is lost. */
+  private async sendPlain(
+    target: ChatTarget,
+    text: string,
+    options: SendOptions,
+  ): Promise<number[]> {
+    const ids: number[] = []
+    const parts = splitText(text, PLAIN_LIMIT)
+    for (const [index, part] of parts.entries()) {
+      // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
+      const message = await this.bot.api.sendMessage(target.chatId, part, {
+        ...thread(target),
+        disable_notification: options.silent,
+        reply_markup:
+          index === parts.length - 1 ? keyboard(options.buttons) : undefined,
+      })
+      ids.push(message.message_id)
     }
     return ids
   }

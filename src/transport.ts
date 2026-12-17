@@ -14,6 +14,8 @@ export interface SendOptions {
   /** Deliver without a notification sound. */
   silent?: boolean
   buttons?: Button[][]
+  /** Send the text as it is, without Markdown: text a program wrote, not the model. */
+  plain?: boolean
 }
 
 /**
@@ -28,7 +30,10 @@ export interface Transport {
   deleteThread(chatId: number, threadId: number): Promise<void>
   /** Link that opens the thread, when the platform has one. */
   threadLink(threadId: number): string | undefined
-  /** Sends Markdown text, split into several messages when it is long. Returns the message ids. */
+  /**
+   * Sends Markdown text, or plain text with `plain`, split into several messages when it is long.
+   * Returns the message ids.
+   */
   send(
     target: ChatTarget,
     markdown: string,
