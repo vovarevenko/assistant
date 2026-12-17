@@ -1242,10 +1242,24 @@ export class Sessions {
       .listSessions(realm)
       .filter(candidate => candidate.project === card.slug)
     for (const session of sessions) this.live.get(session.id)?.close()
+    await this.projectRetitled(realm, card)
+  }
+
+  /** Gives the main thread of a project, in every chat that has one, the title of its card. */
+  async projectRetitled(realm: string, card: ProjectCard): Promise<void> {
+    const chats = new Set(
+      this.store
+        .listSessions(realm)
+        .filter(session => session.project === card.slug && session.pinned)
+        .flatMap(session =>
+          session.chat_id === null ? [] : [session.chat_id],
+        ),
+    )
     await Promise.all(
-      sessions
-        .filter(session => session.pinned)
-        .map(session => this.rename(session.id, card.title)),
+      [...chats].map(async chatId => {
+        const main = this.store.findProjectMainSession(card.slug, chatId)
+        if (main) await this.rename(main.id, card.title)
+      }),
     )
   }
 

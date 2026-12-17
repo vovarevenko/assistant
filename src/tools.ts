@@ -505,7 +505,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
     ),
     tool(
       'project_rename',
-      'Rename a project: its folder, card and thread. With `activate`, a draft becomes a regular project. With the same slug only the title changes, and an active project whose thread was deleted gets a new one.',
+      'Rename a project: its folder, card and main thread in Telegram. With `activate`, a draft becomes a regular project. With the same slug only the title changes, and an active project whose thread was deleted gets a new one.',
       {
         slug: z.string(),
         new_slug: z.string(),
@@ -523,6 +523,9 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         }
         projects.save(card)
         if (slug !== newSlug) await sessions.projectRenamed(realm, slug, card)
+        else if (card.title !== found.title) {
+          await sessions.projectRetitled(realm, card)
+        }
         if (card.status === 'active') {
           await sessions.ensureProjectThread(card, session)
         }
@@ -531,7 +534,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
     ),
     tool(
       'project_update',
-      'Change fields of a project card. The notes of a card are edited in its file, projects/<slug>.md.',
+      'Change fields of a project card; a new title also renames the main thread of the project in Telegram. The notes of a card are edited in its file, projects/<slug>.md.',
       {
         slug: z.string(),
         title: z.string().optional(),
@@ -554,13 +557,17 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
             'Deploy command, run by the gateway after the owner confirms',
           ),
       },
-      reply(({ slug, ...fields }) => {
+      reply(async ({ slug, ...fields }) => {
         const card = projects.get(slug)
         if (!card) throw new Error(`Project "${slug}" not found`)
         const changed = Object.fromEntries(
           Object.entries(fields).filter(([, value]) => value !== undefined),
         )
-        projects.save({ ...card, ...changed })
+        const updated = { ...card, ...changed }
+        projects.save(updated)
+        if (updated.title !== card.title) {
+          await sessions.projectRetitled(realm, updated)
+        }
         return `Card of project ${slug} updated.`
       }),
     ),
@@ -698,6 +705,17 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         }
         await Promise.all(targets.map(target => sessions.remove(target)))
         return `Deleted: ${targets.map(target => `"${target.title}"`).join(', ')}.`
+      }),
+    ),
+    tool(
+      'session_rename',
+      'Rename another session and its thread in Telegram. The current session is renamed with thread_rename.',
+      { session: z.string(), title: z.string().min(1).max(60) },
+      reply(async ({ session: ref, title }) => {
+        const target = sessions.resolve(ref, realm)
+        await sessions.rename(target.id, title)
+        const renamed = sessions.resolve(target.id, realm)
+        return `Session renamed to "${renamed.title}".`
       }),
     ),
     tool(

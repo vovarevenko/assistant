@@ -195,6 +195,34 @@ test('a project gets one pinned main thread named after it', async () => {
   assert.equal(store.findProjectMainSession('blog', PRIMARY_ID)?.id, first.id)
 })
 
+test('a new title of a project renames its main thread but not other pinned sessions', async () => {
+  const { sessions, projects, transport, store, home } = await setup()
+  const card = projects.create({ slug: 'blog', title: 'Blog' })
+  const asker = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 1,
+  })
+  const main = await sessions.ensureProjectThread(card, asker)
+  assert.ok(main)
+  const other = store.createSession({
+    kind: 'executor',
+    cwd: '/w/blog',
+    project: 'blog',
+    chatId: PRIMARY_ID,
+    threadId: 55,
+    title: 'blog · pinned',
+    pinned: true,
+  })
+  await sessions.projectRetitled('main', { ...card, title: 'The Blog' })
+  assert.equal(store.getSession(main.id)?.title, 'The Blog')
+  assert.equal(store.getSession(other.id)?.title, 'blog · pinned')
+  assert.deepEqual(transport.renamed, [
+    { threadId: main.thread_id, title: 'The Blog' },
+  ])
+})
+
 test('renaming a session renames its thread and keeps the project prefix', async () => {
   const { sessions, store, transport } = await setup()
   const session = store.createSession({
