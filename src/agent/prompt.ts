@@ -4,7 +4,11 @@ import { join } from 'node:path'
 import type { Config } from '../config.ts'
 import type { Connector } from '../connectors.ts'
 import type { HomeContext } from '../home.ts'
-import type { LimitsSnapshot, UsageWindow } from '../limits.ts'
+import {
+  currentReading,
+  type LimitsSnapshot,
+  type UsageWindow,
+} from '../limits.ts'
 import { type ProjectCard, shownTitle } from '../projects.ts'
 import type { SessionRow, TaskRow } from '../store.ts'
 import { formatZoned } from '../time.ts'
@@ -77,16 +81,20 @@ function projectLine(project: ProjectCard): string {
   return `- ${project.slug} — "${shownTitle(project.title)}" (${project.status}), folder ${project.dir}${repo}`
 }
 
+/** A reading that is stale or older than its window's reset is left out rather than shown as current. */
 function limitsLine(
   label: string,
-  window: UsageWindow | undefined,
+  stored: UsageWindow | undefined,
   timezone: string,
+  now: number,
 ): string {
+  const window = currentReading(stored, now)
   if (!window) return ''
   const reset = window.resetsAt
     ? `, resets ${formatZoned(window.resetsAt, timezone)}`
     : ''
-  return `- ${label}: ${String(Math.round(window.utilization))}% used${reset}`
+  const observed = formatZoned(window.observedAt, timezone)
+  return `- ${label}: ${String(Math.round(window.utilization))}% used${reset} (as of ${observed})`
 }
 
 function section(title: string, body: string): string {
@@ -165,8 +173,8 @@ export function assistantPrompt(
     section(
       'Subscription limits',
       lines([
-        limitsLine('5-hour window', input.limits.fiveHour, timezone),
-        limitsLine('Week', input.limits.sevenDay, timezone),
+        limitsLine('5-hour window', input.limits.fiveHour, timezone, now),
+        limitsLine('Week', input.limits.sevenDay, timezone, now),
       ]),
     ),
     section('Model rules for executors', input.home.modelPolicy),

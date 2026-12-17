@@ -120,6 +120,17 @@ function eventTime(value: unknown): number | undefined {
   return value < 1e12 ? value * 1000 : value
 }
 
+/** The shown reading of a window: nothing once it is stale or has reset since it was taken. */
+export function currentReading(
+  window: UsageWindow | undefined,
+  now: number,
+): UsageWindow | undefined {
+  if (!window) return undefined
+  if (window.resetsAt !== undefined && window.resetsAt <= now) return undefined
+  if (now - window.observedAt > STALE_MS) return undefined
+  return window
+}
+
 const KV_KEY = 'limits'
 
 /** Holds the latest usage readings and persists them across restarts. */

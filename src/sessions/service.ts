@@ -41,7 +41,7 @@ import {
   whyUnfollowed,
   within,
 } from '../files.ts'
-import type { Limits } from '../limits.ts'
+import { currentReading, type Limits } from '../limits.ts'
 import { logger } from '../log.ts'
 import { programPlaceOf, programPlaces } from '../programs.ts'
 import { folderPath, type ProjectCard } from '../projects.ts'
@@ -1682,7 +1682,10 @@ export class Sessions {
       .filter(session => session.status === 'running')
     const limits = this.limits.current()
     const timezone = realm.config.owner.timezone
-    const window = (label: string, value: typeof limits.fiveHour) => {
+    const now = Date.now()
+    const window = (label: string, stored: typeof limits.fiveHour) => {
+      // A stale reading, or one taken before the window reset, says nothing about it now.
+      const value = currentReading(stored, now)
       if (!value) return `- ${t('limits.unknown', { label })}`
       const percent = Math.round(value.utilization)
       return value.resetsAt

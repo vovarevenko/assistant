@@ -3,6 +3,7 @@ import { test } from 'node:test'
 
 import {
   canRunBackground,
+  currentReading,
   Limits,
   type LimitsSnapshot,
   needsUsageProbe,
@@ -171,6 +172,13 @@ test('a malformed window of a rate-limit event is skipped', () => {
     NOW,
   )
   assert.deepEqual(limits.current(), {})
+})
+
+test('a stale reading or one taken before its reset is not shown', () => {
+  assert.deepEqual(currentReading(window(40, 2), NOW), window(40, 2))
+  assert.equal(currentReading(window(40, 2, 7 * 60), NOW), undefined)
+  assert.equal(currentReading(window(99, -1), NOW), undefined)
+  assert.equal(currentReading(undefined, NOW), undefined)
 })
 
 test('usage readings are stored and survive a restart', () => {
