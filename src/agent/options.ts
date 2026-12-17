@@ -178,7 +178,10 @@ export function buildOptions(input: OptionsInput): Options {
   const assistant = session.kind === 'assistant'
   const env = baseEnvironment(config)
   // Skills every agent works by, the executor included, so nothing in them is about the owner.
-  const plugins = [localPlugin(config, 'plugin-git')]
+  const plugins = [
+    localPlugin(config, 'plugin-git'),
+    localPlugin(config, 'plugin-apple'),
+  ]
 
   const options: Options = {
     cwd: session.cwd,

@@ -223,10 +223,13 @@ test('an executor loads the skills every agent works by and none of the assistan
       abortController: new AbortController(),
       connectors: [],
     }).plugins?.map(plugin => plugin.path)
-  const everyAgent = join(config.rootDir, 'plugin-git')
-  assert.deepEqual(pluginsOf('executor'), [everyAgent])
+  const everyAgent = [
+    join(config.rootDir, 'plugin-git'),
+    join(config.rootDir, 'plugin-apple'),
+  ]
+  assert.deepEqual(pluginsOf('executor'), everyAgent)
   assert.deepEqual(pluginsOf('assistant'), [
-    everyAgent,
+    ...everyAgent,
     join(config.rootDir, 'plugin'),
   ])
 })
