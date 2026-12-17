@@ -25,7 +25,12 @@ import { ROOT_DIR } from '../src/config.ts'
 import { verifyLinearSignature } from '../src/http.ts'
 import { Limits } from '../src/limits.ts'
 import { createRealm, Realms } from '../src/realms.ts'
-import type { TurnInput, TurnOutcome } from '../src/sessions/live.ts'
+import {
+  splitsAnswer,
+  TurnAnswer,
+  type TurnInput,
+  type TurnOutcome,
+} from '../src/sessions/live.ts'
 import { SessionError, Sessions } from '../src/sessions/service.ts'
 import { type SessionRow, Store } from '../src/store.ts'
 import { splitText } from '../src/telegram/transport.ts'
@@ -2581,4 +2586,31 @@ test('a message waiting for a clone goes with its session when the session is st
     await new Promise(resolve => setTimeout(resolve, 10))
   assert.deepEqual(spawned, [kept.id])
   assert.equal(store.getSession(deleted.id), undefined)
+})
+
+test('text on both sides of a closing tool is one answer, any other tool call starts it anew', () => {
+  const answer = new TurnAnswer()
+  answer.add({ type: 'text', text: 'Checking the logs.' })
+  answer.add({ type: 'tool_use', name: 'Bash' })
+  answer.add({ type: 'text', text: 'The report.' })
+  answer.add({ type: 'tool_use', name: 'mcp__bridge__turn_status' })
+  answer.add({ type: 'text', text: 'Waiting for you.' })
+  assert.equal(answer.value, 'The report.\n\nWaiting for you.')
+
+  const assistant = new TurnAnswer()
+  assistant.add({ type: 'text', text: 'Done.' })
+  assistant.add({ type: 'tool_use', name: 'mcp__assistant__turn_status' })
+  assert.equal(assistant.value, 'Done.')
+  assistant.add({ type: 'tool_use', name: 'Read' })
+  assert.equal(assistant.value, 'Done.')
+  assistant.add({ type: 'text', text: 'Read it.' })
+  assert.equal(assistant.value, 'Read it.')
+})
+
+test('the closing tools are the end-of-turn tools of the gateway servers', () => {
+  assert.equal(splitsAnswer('mcp__bridge__turn_status'), false)
+  assert.equal(splitsAnswer('mcp__bridge__task_report'), false)
+  assert.equal(splitsAnswer('mcp__assistant__turn_status'), false)
+  assert.equal(splitsAnswer('mcp__other__turn_status'), true)
+  assert.equal(splitsAnswer(undefined), true)
 })

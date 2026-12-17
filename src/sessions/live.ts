@@ -126,10 +126,46 @@ interface StreamEvent {
   content_block?: { type: string; name?: string }
 }
 
-interface ContentBlock {
+export interface ContentBlock {
   type: string
   text?: string
   name?: string
+}
+
+/**
+ * The gateway's end-of-turn tools (see `src/tools.ts`). The agent calls them after its answer and
+ * often adds a closing line: the text on both sides is one answer, or only that line would reach
+ * the chat and the answer itself would vanish with the draft.
+ */
+const CLOSING_TOOLS = new Set([
+  'mcp__assistant__turn_status',
+  'mcp__bridge__turn_status',
+  'mcp__bridge__task_report',
+])
+
+/** Whether a tool call ends the text before it: any call but a closing one. */
+export function splitsAnswer(toolName: string | undefined): boolean {
+  return !CLOSING_TOOLS.has(toolName ?? '')
+}
+
+/** The answer of a turn: the text after its last tool call, the closing tools aside. */
+export class TurnAnswer {
+  private text = ''
+  private split = false
+
+  add(block: ContentBlock): void {
+    if (block.type === 'tool_use') {
+      if (splitsAnswer(block.name)) this.split = true
+    } else if (block.type === 'text' && block.text) {
+      this.text =
+        this.split || !this.text ? block.text : `${this.text}\n\n${block.text}`
+      this.split = false
+    }
+  }
+
+  get value(): string {
+    return this.text
+  }
 }
 
 /**
@@ -151,7 +187,9 @@ export class LiveSession {
   private historyNotice = false
   private turnStartedAt = 0
   private blockText = ''
-  private lastText = ''
+  /** A tool call that ends the text shown in the draft: the next text starts it anew. */
+  private draftSplit = false
+  private answer = new TurnAnswer()
   private lastUuid: string | null = null
   private claudeSessionId: string | null = null
 
@@ -248,7 +286,8 @@ export class LiveSession {
     this.interrupted = false
     this.turnStartedAt = Date.now()
     this.blockText = ''
-    this.lastText = ''
+    this.draftSplit = false
+    this.answer = new TurnAnswer()
     this.lastUuid = null
     const target = this.opts.target()
     if (!target) return
@@ -298,12 +337,8 @@ export class LiveSession {
       case 'assistant':
         if (message.parent_tool_use_id === null) {
           this.lastUuid = message.uuid
-          const blocks = message.message.content as ContentBlock[]
-          const text = blocks
-            .filter(block => block.type === 'text' && block.text)
-            .map(block => block.text)
-            .join('\n\n')
-          if (text) this.lastText = text
+          for (const block of message.message.content as ContentBlock[])
+            this.answer.add(block)
         }
         break
       case 'rate_limit_event':
@@ -311,10 +346,14 @@ export class LiveSession {
         break
       case 'result': {
         if (message.subtype === 'success') {
-          await this.endTurn(!message.is_error, message.result || this.lastText)
+          // `result` holds only the text after the last tool call, a closing one included.
+          const text = message.is_error
+            ? message.result || this.answer.value
+            : this.answer.value || message.result
+          await this.endTurn(!message.is_error, text)
         } else if (this.interrupted) {
           // A stopped turn ends as an error of the process; what matters is the text written so far.
-          await this.endTurn(false, this.lastText)
+          await this.endTurn(false, this.answer.value)
         } else {
           const errors = message.errors.join('; ')
           await this.endTurn(
@@ -334,9 +373,13 @@ export class LiveSession {
     if (!this.draft) return
     if (event.type === 'content_block_start') {
       if (event.content_block?.type === 'text') {
-        this.blockText = ''
+        // The draft shows what the answer will be: text before a closing tool stays in it.
+        if (this.draftSplit) this.blockText = ''
+        else if (this.blockText) this.blockText += '\n\n'
+        this.draftSplit = false
         this.draft.setStatus('')
       } else if (event.content_block?.type === 'tool_use') {
+        if (splitsAnswer(event.content_block.name)) this.draftSplit = true
         this.draft.setStatus(`${event.content_block.name ?? 'tool'}…`)
       }
     } else if (
