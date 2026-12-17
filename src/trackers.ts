@@ -89,6 +89,10 @@ export class BackgroundWork {
       ) {
         this.probedAt = now
         await this.probe()
+        if (needsUsageProbe(this.limits.current(), now))
+          log.warn('usage probe gave no weekly reading; idle tasks wait', {
+            waiting: waiting.length,
+          })
       }
       if (!shouldDrainIdle(this.limits.current(), this.config.limits, now))
         return
