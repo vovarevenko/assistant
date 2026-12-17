@@ -125,6 +125,54 @@ test('rate-limit events are normalised to percentages and milliseconds', () => {
   })
 })
 
+test('the windows of a rate-limit event give the week even when the 5-hour window limits', () => {
+  const limits = new Limits(new Store(':memory:'))
+  // What Claude Code sends on an ordinary request: the top level names the limiting window
+  // without its utilization, every window is in `unifiedWindows`.
+  limits.recordEvent(
+    {
+      rateLimitType: 'five_hour',
+      resetsAt: Math.floor((NOW + 2 * HOUR) / 1000),
+      unifiedWindows: {
+        five_hour: {
+          utilization: 0.05,
+          resetsAt: Math.floor((NOW + 2 * HOUR) / 1000),
+        },
+        seven_day: {
+          utilization: 0.2,
+          resetsAt: Math.floor((NOW + 2 * HOUR) / 1000),
+        },
+      },
+    },
+    NOW,
+  )
+  assert.deepEqual(limits.current(), {
+    fiveHour: { utilization: 5, resetsAt: NOW + 2 * HOUR, observedAt: NOW },
+    sevenDay: { utilization: 20, resetsAt: NOW + 2 * HOUR, observedAt: NOW },
+  })
+  // A fifth of the week used two hours before its reset: idle work may run.
+  assert.equal(shouldDrainIdle(limits.current(), policy, NOW), true)
+})
+
+test('a window past its cap reads above 100 percent', () => {
+  const limits = new Limits(new Store(':memory:'))
+  limits.recordEvent(
+    { unifiedWindows: { five_hour: { utilization: 1.05, resetsAt: 0 } } },
+    NOW,
+  )
+  assert.equal(limits.current().fiveHour?.utilization, 105)
+  assert.equal(limits.current().fiveHour?.resetsAt, undefined)
+})
+
+test('a malformed window of a rate-limit event is skipped', () => {
+  const limits = new Limits(new Store(':memory:'))
+  limits.recordEvent(
+    { unifiedWindows: { seven_day: { utilization: '20%' } } },
+    NOW,
+  )
+  assert.deepEqual(limits.current(), {})
+})
+
 test('usage readings are stored and survive a restart', () => {
   const store = new Store(':memory:')
   new Limits(store).recordUsage(

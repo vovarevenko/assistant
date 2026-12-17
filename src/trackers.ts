@@ -46,20 +46,26 @@ export class BackgroundWork {
   private readonly runners: () => readonly RealmRunner[]
   private readonly limits: Limits
   private readonly config: Config
+  private readonly probe: () => Promise<unknown>
   /** When an idle task of each realm last started; kept in memory, a restart starts anew. */
   private readonly idleStarted = new Map<string, number>()
   private probedAt = 0
   private ticking = false
 
-  /** `config` gives the limits policy of the instance and signs the usage probe in. */
+  /**
+   * `config` gives the limits policy of the instance and signs the usage probe in; `probe`
+   * replaces the request to Claude Code that refreshes the usage readings.
+   */
   constructor(deps: {
     runners: () => readonly RealmRunner[]
     limits: Limits
     config: Config
+    probe?: () => Promise<unknown>
   }) {
     this.runners = deps.runners
     this.limits = deps.limits
     this.config = deps.config
+    this.probe = deps.probe ?? (() => probe(deps.config, deps.limits))
   }
 
   async tick(now: number = Date.now()): Promise<void> {
@@ -82,7 +88,7 @@ export class BackgroundWork {
         now - this.probedAt >= PROBE_INTERVAL_MS
       ) {
         this.probedAt = now
-        await probe(this.config, this.limits)
+        await this.probe()
       }
       if (!shouldDrainIdle(this.limits.current(), this.config.limits, now))
         return

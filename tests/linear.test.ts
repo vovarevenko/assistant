@@ -400,6 +400,45 @@ test('idle tasks of the realms take turns on the spare capacity, one at a time',
   assert.deepEqual(started, [])
 })
 
+test('an idle task starts once the usage probe reports a week used below pace', async () => {
+  const now = Date.now()
+  const limits = new Limits(new Store(':memory:'))
+  const started: string[] = []
+  const main = new FakeRunner('main', started)
+  main.result = { busy: false, idle: idleTask('A-1') }
+  let probes = 0
+  const work = new BackgroundWork({
+    runners: () => [main],
+    limits,
+    config: testConfig(),
+    // Claude Code reports the week only among the windows of a rate-limit event.
+    probe: () => {
+      probes += 1
+      const resetsAt = Math.floor((now + 2 * 3_600_000) / 1000)
+      limits.recordEvent(
+        {
+          rateLimitType: 'five_hour',
+          unifiedWindows: {
+            five_hour: { utilization: 0.1, resetsAt },
+            seven_day: { utilization: 0.2, resetsAt },
+          },
+        },
+        now,
+      )
+      return Promise.resolve()
+    },
+  })
+
+  await work.tick(now)
+  assert.equal(probes, 1)
+  assert.deepEqual(started, ['main:A-1'])
+
+  // The reading is fresh: the next tick decides without asking again.
+  await work.tick(now + 1)
+  assert.equal(probes, 1)
+  assert.deepEqual(started, ['main:A-1', 'main:A-1'])
+})
+
 test('a reported run frees its session though a repeating task stays open', async () => {
   const config = testConfig()
   const store = new Store(':memory:')

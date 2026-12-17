@@ -83,9 +83,41 @@ export function needsUsageProbe(
   )
 }
 
-/** Rate-limit events report a fraction, the usage request reports a percentage. */
-function toPercent(value: number): number {
-  return value <= 1 ? value * 100 : value
+/**
+ * One window of a rate-limit event as Claude Code reads it from the response headers: the
+ * share used as a fraction of the cap (above 1 past it) and the reset in epoch seconds.
+ */
+interface EventWindow {
+  utilization?: unknown
+  resetsAt?: unknown
+}
+
+/**
+ * The SDK `rate_limit_event` payload. The top level describes only the window that limits the
+ * account right now, and carries its utilization only near a threshold, so it almost never
+ * tells about the week. `unifiedWindows` holds every window on every event; the SDK types
+ * mark it internal, so it is read defensively.
+ */
+export interface RateLimitInfo {
+  rateLimitType?: string
+  utilization?: number
+  resetsAt?: number
+  unifiedWindows?: {
+    five_hour?: EventWindow
+    seven_day?: EventWindow
+  }
+}
+
+const WINDOWS = [
+  ['five_hour', 'fiveHour'],
+  ['seven_day', 'sevenDay'],
+] as const
+
+/** Rate-limit events give epoch seconds; a value that already looks like milliseconds stays. */
+function eventTime(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)
+    return undefined
+  return value < 1e12 ? value * 1000 : value
 }
 
 const KV_KEY = 'limits'
@@ -104,11 +136,19 @@ export class Limits {
     return this.snapshot
   }
 
-  /** Feed for the SDK `rate_limit_event` message. */
-  recordEvent(
-    info: { rateLimitType?: string; utilization?: number; resetsAt?: number },
-    now: number = Date.now(),
-  ): void {
+  /** Feed for the SDK `rate_limit_event` message; its utilizations are fractions. */
+  recordEvent(info: RateLimitInfo, now: number = Date.now()): void {
+    const seen = new Set<keyof LimitsSnapshot>()
+    for (const [source, key] of WINDOWS) {
+      const window = info.unifiedWindows?.[source]
+      if (typeof window?.utilization !== 'number') continue
+      seen.add(key)
+      this.set(key, {
+        utilization: window.utilization * 100,
+        resetsAt: eventTime(window.resetsAt),
+        observedAt: now,
+      })
+    }
     if (info.utilization === undefined) return
     const key =
       info.rateLimitType === 'five_hour'
@@ -116,15 +156,10 @@ export class Limits {
         : info.rateLimitType === 'seven_day'
           ? 'sevenDay'
           : undefined
-    if (!key) return
+    if (!key || seen.has(key)) return
     this.set(key, {
-      utilization: toPercent(info.utilization),
-      // The event carries seconds since the epoch.
-      resetsAt: info.resetsAt
-        ? info.resetsAt < 1e12
-          ? info.resetsAt * 1000
-          : info.resetsAt
-        : undefined,
+      utilization: info.utilization * 100,
+      resetsAt: eventTime(info.resetsAt),
       observedAt: now,
     })
   }
@@ -144,10 +179,7 @@ export class Limits {
     now: number = Date.now(),
   ): void {
     if (!limits) return
-    for (const [source, key] of [
-      ['five_hour', 'fiveHour'],
-      ['seven_day', 'sevenDay'],
-    ] as const) {
+    for (const [source, key] of WINDOWS) {
       const window = limits[source]
       if (typeof window?.utilization !== 'number') continue
       const resetsAt = Date.parse(window.resets_at ?? '')
