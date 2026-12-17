@@ -22,6 +22,10 @@ node_modules/
 .claude/scheduled_tasks.json
 .claude/worktrees/
 
+# Temporary folder of the tests in a session of this instance (see AGENTS.md); the sandbox
+# mounts placeholders over what they leave there, so the linters cannot read it.
+.tmp/
+
 # Local runtime data: state, transcripts, the home repository, the workspace
 .data/
 
