@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 
 import { readSessions, Store } from '../src/store.ts'
 
@@ -432,4 +432,25 @@ test('sessions are read without writing, from a database of before realms too', 
     ['a'],
   )
   assert.deepEqual(readSessions(old, '2'), [])
+})
+
+test('of pinned sessions created in one millisecond the first one is the main session of a project', () => {
+  const store = new Store(':memory:')
+  mock.method(Date, 'now', () => Date.UTC(2026, 11, 17, 12, 0))
+  try {
+    const pinned = (threadId: number) =>
+      store.createSession({
+        kind: 'executor',
+        cwd: '/w/blog',
+        project: 'blog',
+        chatId: CHAT,
+        threadId,
+        pinned: true,
+      })
+    const main = pinned(900)
+    pinned(55)
+    assert.equal(store.findProjectMainSession('blog', CHAT)?.id, main.id)
+  } finally {
+    mock.restoreAll()
+  }
 })

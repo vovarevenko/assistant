@@ -412,14 +412,17 @@ export class Store {
     )
   }
 
-  /** The pinned main session of a project in a chat: the thread named after the project. */
+  /**
+   * The pinned main session of a project in a chat: the thread named after the project. Sessions
+   * created within one millisecond keep the order they were inserted in.
+   */
   findProjectMainSession(
     project: string,
     chatId: number,
   ): SessionRow | undefined {
     return this.get<SessionRow>(
       `SELECT * FROM sessions WHERE project = ? AND chat_id = ? AND pinned = 1 AND status != 'deleted'
-       ORDER BY created_at ASC LIMIT 1`,
+       ORDER BY created_at ASC, rowid ASC LIMIT 1`,
       project,
       chatId,
     )
