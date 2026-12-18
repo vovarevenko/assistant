@@ -37,12 +37,10 @@ export function splitText(text: string, limit: number): string[] {
 }
 
 /**
- * A line that looks empty but is not whitespace for Telegram: the braille blank. Telegram drops
- * the blank line between a list and the next block, so the heading of that block sticks to the
- * last item; a line with this character keeps the gap. If it ever shows up wrong, a line with
- * a single em dash "—" is the agreed fallback.
+ * A line with a single em dash. Telegram drops the blank line between a list and the next block,
+ * so the heading of that block sticks to the last item; this line separates them instead.
  */
-export const BLOCK_GAP = '\u2800'
+export const BLOCK_GAP = '\u2014'
 
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/
 const FENCE = /^\s*(?:```|~~~)/

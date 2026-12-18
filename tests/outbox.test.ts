@@ -207,7 +207,7 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
   ])
 })
 
-const GAP = '\u2800'
+const GAP = '\u2014'
 
 test('the blank line between a list and the next block is kept by a line Telegram does not drop', async () => {
   const markdown = [
