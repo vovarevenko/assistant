@@ -23,8 +23,17 @@ export interface SendOptions {
  * tests replace it with a recorder.
  */
 export interface Transport {
-  /** Creates a thread and returns its id, or `undefined` when the chat cannot have threads. */
-  createThread(chatId: number, title: string): Promise<number | undefined>
+  /**
+   * Creates a thread and returns its id, or `undefined` when the chat cannot have threads.
+   * A thread of the assistant itself is marked with an icon, to tell it from the threads of executors.
+   */
+  createThread(
+    chatId: number,
+    title: string,
+    options?: { assistant?: boolean },
+  ): Promise<number | undefined>
+  /** Marks an existing thread as one of the assistant; false when the platform has no icon for it. */
+  markAssistantThread(chatId: number, threadId: number): Promise<boolean>
   renameThread(chatId: number, threadId: number, title: string): Promise<void>
   /** Deletes a thread together with every message in it. */
   deleteThread(chatId: number, threadId: number): Promise<void>

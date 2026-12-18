@@ -392,7 +392,8 @@ export class Sessions {
   ): Promise<SessionRow> {
     const title = clip(firstText, TITLE_LIMIT) || t('session.new')
     const thread =
-      threadId ?? (await this.transport.createThread(chatId, title))
+      threadId ??
+      (await this.transport.createThread(chatId, title, { assistant: true }))
     const realm = this.realmOfChat(chatId)
     return this.store.createSession({
       kind: 'assistant',
@@ -1275,12 +1276,37 @@ export class Sessions {
     const threadId = await this.transport.createThread(
       chatId,
       clip(title, TITLE_LIMIT),
+      { assistant: session.kind === 'assistant' },
     )
     this.store.updateSession(session.id, {
       chat_id: chatId,
       thread_id: threadId ?? null,
     })
     return { chatId, threadId: threadId ?? null }
+  }
+
+  /**
+   * Marks the open threads of assistant sessions with the assistant icon, once: threads made
+   * before the icons existed have none. Tried again at the next start while Telegram has no icon.
+   */
+  async markAssistantThreads(): Promise<void> {
+    const key = 'assistant-thread-icons'
+    if (this.store.kvGet<boolean>(key)) return
+    for (const session of this.store.listSessions()) {
+      if (
+        session.kind !== 'assistant' ||
+        session.chat_id === null ||
+        session.thread_id === null
+      )
+        continue
+      // oxlint-disable-next-line no-await-in-loop -- one request at a time stays within the limits of Telegram
+      const marked = await this.transport.markAssistantThread(
+        session.chat_id,
+        session.thread_id,
+      )
+      if (!marked) return
+    }
+    this.store.kvSet(key, true)
   }
 
   /** The pinned "background" thread: silent reports and confirmations of sessions without a chat. */
@@ -1292,7 +1318,9 @@ export class Sessions {
       return { chatId, threadId: session.thread_id }
     const realm = this.realmOfChat(chatId)
     const title = t('session.background')
-    const threadId = await this.transport.createThread(chatId, title)
+    const threadId = await this.transport.createThread(chatId, title, {
+      assistant: true,
+    })
     const created = this.store.createSession({
       kind: 'assistant',
       realm: realm.key,
@@ -1614,7 +1642,9 @@ export class Sessions {
       return
     }
     const title = clip(`⑂ ${source.title}`, TITLE_LIMIT)
-    const threadId = await this.transport.createThread(message.chatId, title)
+    const threadId = await this.transport.createThread(message.chatId, title, {
+      assistant: source.kind === 'assistant',
+    })
     const session = this.store.createSession({
       kind: source.kind,
       realm: source.realm,

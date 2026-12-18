@@ -195,6 +195,11 @@ test('a project gets one pinned main thread named after it', async () => {
   assert.ok(first)
   assert.equal(second?.id, first.id)
   assert.deepEqual(transport.created, ['Blog'])
+  assert.deepEqual(
+    transport.createdAssistant,
+    [],
+    'a project thread is an executor one',
+  )
   assert.equal(first.pinned, 1)
   assert.equal(first.kind, 'executor')
   assert.equal(store.findProjectMainSession('blog', PRIMARY_ID)?.id, first.id)
@@ -251,6 +256,7 @@ test('the background thread is created once and is exempt from expiry', async ()
   const second = await sessions.backgroundTarget(PRIMARY_ID)
   assert.deepEqual(first, second)
   assert.deepEqual(transport.created, [t('session.background')])
+  assert.deepEqual(transport.createdAssistant, [t('session.background')])
   assert.equal(store.listSessions()[0]?.pinned, 1)
   await sessions.notify('✅ done', { silent: true })
   assert.deepEqual(transport.sent.at(-1), {
@@ -2613,4 +2619,26 @@ test('the closing tools are the end-of-turn tools of the gateway servers', () =>
   assert.equal(splitsAnswer('mcp__assistant__turn_status'), false)
   assert.equal(splitsAnswer('mcp__other__turn_status'), true)
   assert.equal(splitsAnswer(undefined), true)
+})
+
+test('open assistant threads are marked once, executor ones are left alone', async () => {
+  const { sessions, transport, store, home } = await setup()
+  const assistant = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 5,
+  })
+  store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 6,
+  })
+  store.createSession({ kind: 'assistant', cwd: home.dir })
+  await sessions.markAssistantThreads()
+  assert.deepEqual(transport.marked, [assistant.thread_id])
+  await sessions.markAssistantThreads()
+  assert.deepEqual(transport.marked, [5], 'the second start marks nothing')
 })

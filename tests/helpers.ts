@@ -83,6 +83,10 @@ export class FakeTransport implements Transport {
   readonly deletedThreads: number[] = []
   readonly renamed: { threadId: number; title: string }[] = []
   readonly created: string[] = []
+  /** The titles of the threads created with the assistant icon. */
+  readonly createdAssistant: string[] = []
+  /** The threads marked afterwards as threads of the assistant. */
+  readonly marked: number[] = []
   /** The chat of every thread in `created`, in the same order. */
   readonly createdIn: number[] = []
   /** Set to false to imitate a chat that cannot have threads. */
@@ -90,12 +94,22 @@ export class FakeTransport implements Transport {
   private nextThread = 100
   private nextMessage = 1
 
-  createThread(chatId: number, title: string): Promise<number | undefined> {
+  createThread(
+    chatId: number,
+    title: string,
+    options: { assistant?: boolean } = {},
+  ): Promise<number | undefined> {
     if (!this.threads) return Promise.resolve(undefined)
     this.created.push(title)
+    if (options.assistant) this.createdAssistant.push(title)
     this.createdIn.push(chatId)
     this.nextThread += 1
     return Promise.resolve(this.nextThread)
+  }
+
+  markAssistantThread(_chatId: number, threadId: number): Promise<boolean> {
+    this.marked.push(threadId)
+    return Promise.resolve(true)
   }
 
   renameThread(

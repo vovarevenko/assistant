@@ -12,6 +12,9 @@ import type {
 
 const log = logger('telegram')
 
+/** Emoji of the icon of an assistant thread, the first one Telegram offers to bots wins. */
+const ASSISTANT_ICONS = ['🤖', '🧠', '💡']
+
 /** A rich message holds 32,768 characters; a plain one 4,096. Both limits are approached with a margin. */
 const RICH_LIMIT = 30_000
 const PLAIN_LIMIT = 4_000
@@ -49,26 +52,79 @@ function thread(target: ChatTarget): { message_thread_id?: number } {
 /** The Telegram implementation of the chat transport: rich Markdown messages, drafts and topics. */
 export class TelegramTransport implements Transport {
   private readonly bot: Bot
+  private icon: Promise<string | undefined> | undefined
 
   constructor(bot: Bot) {
     this.bot = bot
   }
 
+  /** The custom emoji id of the assistant icon, asked of Telegram once; undefined when there is none. */
+  private assistantIcon(): Promise<string | undefined> {
+    this.icon ??= this.bot.api
+      .getForumTopicIconStickers()
+      .then(stickers => {
+        for (const emoji of ASSISTANT_ICONS) {
+          const found = stickers.find(sticker => sticker.emoji === emoji)
+          if (found?.custom_emoji_id) return found.custom_emoji_id
+        }
+        log.warn('no suitable thread icon among those Telegram offers', {
+          offered: stickers.map(sticker => sticker.emoji),
+        })
+        return undefined
+      })
+      .catch((error: unknown) => {
+        // A failed lookup is not remembered: the next thread asks again.
+        this.icon = undefined
+        log.warn('cannot get the thread icons', { error })
+        return undefined
+      })
+    return this.icon
+  }
+
   async createThread(
     chatId: number,
     title: string,
+    options: { assistant?: boolean } = {},
   ): Promise<number | undefined> {
+    const name = title.slice(0, 128) || t('session.untitled')
+    const icon = options.assistant ? await this.assistantIcon() : undefined
     try {
-      const topic = await this.bot.api.createForumTopic(
-        chatId,
-        title.slice(0, 128) || t('session.untitled'),
-      )
+      if (icon) {
+        try {
+          const topic = await this.bot.api.createForumTopic(chatId, name, {
+            icon_custom_emoji_id: icon,
+          })
+          return topic.message_thread_id
+        } catch (error) {
+          // An icon Telegram refuses must not cost the thread.
+          log.warn('cannot create a thread with an icon', { error })
+        }
+      }
+      const topic = await this.bot.api.createForumTopic(chatId, name)
       return topic.message_thread_id
     } catch (error) {
       // Topics are off for the bot, or this client cannot have them: the chat works without threads.
       log.warn('cannot create a thread', { error })
       return undefined
     }
+  }
+
+  async markAssistantThread(
+    chatId: number,
+    threadId: number,
+  ): Promise<boolean> {
+    const icon = await this.assistantIcon()
+    if (!icon) return false
+    try {
+      // Without `name` the title stays as it is.
+      await this.bot.api.editForumTopic(chatId, threadId, {
+        icon_custom_emoji_id: icon,
+      })
+    } catch (error) {
+      // The icon is already there, or the thread is gone: nothing to mark.
+      log.debug('cannot mark a thread', { chatId, threadId, error })
+    }
+    return true
   }
 
   async renameThread(

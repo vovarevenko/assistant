@@ -240,6 +240,10 @@ async function main(): Promise<void> {
   })
 
   await bot.init()
+  // Threads of the assistant made before the icons existed get theirs, in the background.
+  void sessions.markAssistantThreads().catch((error: unknown) => {
+    log.warn('cannot mark the threads of the assistant', { error })
+  })
 
   const updated = takeMarker(join(config.paths.state, 'update.json'))
   const rolledBack = takeMarker(join(config.paths.state, 'rollback.json'))
