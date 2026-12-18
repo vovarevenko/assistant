@@ -42,41 +42,71 @@ export function splitText(text: string, limit: number): string[] {
  */
 export const BLOCK_GAP = '\u2014'
 
+/**
+ * Two trailing spaces: a hard line break. Telegram parses Markdown like GitHub does, where a
+ * single newline inside a paragraph is soft and shows as a space; at the end of a block the
+ * spaces are dropped, so they are safe wherever the block ends.
+ */
+export const HARD_BREAK = '  '
+
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/
 const FENCE = /^\s*(?:```|~~~)/
+const TABLE_ROW = /^\s*\|/
+/** A line that already ends with a hard break, a backslash one included. */
+const BROKEN = /(?: {2}|\\)$/
+
+const blank = (line: string | undefined): boolean =>
+  line === undefined || line.trim() === ''
 
 /**
- * Puts `BLOCK_GAP` in the blank line that follows a list and precedes a block that is not part of
- * it (a heading, a paragraph, a line of another kind). Code blocks, blank lines inside a list and
- * repeated blank lines are left as they are.
+ * Prepares Markdown for Telegram so that it shows the lines the text has.
+ *
+ * - Every newline inside a block becomes a hard line break, so a line never joins the previous one.
+ * - After the blank line that ends a list and precedes a block that is not part of it (a heading,
+ *   a paragraph, a line of another kind) goes a `BLOCK_GAP` line. The blank line stays, so the
+ *   list ends there: the gap and the heading are not taken for a lazy continuation of the last
+ *   item, and the next list is numbered from its own start.
+ *
+ * Code blocks and table rows are left as they are.
  */
-export function keepBlockGaps(markdown: string): string {
+export function richMarkdown(markdown: string): string {
   const lines = markdown.split('\n')
+  const out: string[] = []
   let fenced = false
   let inList = false
-  return lines
-    .map((line, index) => {
-      if (FENCE.test(line)) {
-        fenced = !fenced
-        inList = false
-        return line
-      }
-      if (fenced) return line
-      if (line.trim() === '') {
-        const next = lines[index + 1]
-        const ends =
-          inList &&
-          next !== undefined &&
-          next.trim() !== '' &&
-          !LIST_ITEM.test(next) &&
-          !/^\s/.test(next)
-        return ends ? BLOCK_GAP : line
-      }
-      if (LIST_ITEM.test(line)) inList = true
-      else if (!/^\s/.test(line)) inList = false
-      return line
-    })
-    .join('\n')
+  for (const [index, line] of lines.entries()) {
+    const next = lines[index + 1]
+    if (FENCE.test(line)) {
+      fenced = !fenced
+      inList = false
+      out.push(line)
+      continue
+    }
+    if (fenced) {
+      out.push(line)
+      continue
+    }
+    if (blank(line)) {
+      out.push(line)
+      const ends =
+        inList &&
+        next !== undefined &&
+        !blank(next) &&
+        !LIST_ITEM.test(next) &&
+        !/^\s/.test(next)
+      if (ends) out.push(BLOCK_GAP + HARD_BREAK)
+      continue
+    }
+    if (LIST_ITEM.test(line)) inList = true
+    else if (!/^\s/.test(line)) inList = false
+    const continues =
+      !blank(next) &&
+      !FENCE.test(next ?? '') &&
+      !TABLE_ROW.test(line) &&
+      !BROKEN.test(line)
+    out.push(continues ? line + HARD_BREAK : line)
+  }
+  return out.join('\n')
 }
 
 function keyboard(buttons: Button[][] | undefined) {
@@ -234,7 +264,7 @@ export class TelegramTransport implements Transport {
         // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
         const message = await this.bot.api.sendRichMessage(
           target.chatId,
-          { markdown: keepBlockGaps(part) },
+          { markdown: richMarkdown(part) },
           other,
         )
         ids.push(message.message_id)
@@ -285,7 +315,7 @@ export class TelegramTransport implements Transport {
     await this.bot.api.editMessageText(
       chatId,
       messageId,
-      { markdown: keepBlockGaps(markdown) },
+      { markdown: richMarkdown(markdown) },
       { reply_markup: keyboard(buttons) },
     )
   }
@@ -305,7 +335,7 @@ export class TelegramTransport implements Transport {
       await this.bot.api.sendRichMessageDraft(
         target.chatId,
         draftId,
-        { markdown: keepBlockGaps(markdown) },
+        { markdown: richMarkdown(markdown) },
         other,
       )
     } catch {
