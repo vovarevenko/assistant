@@ -45,7 +45,7 @@ export function enabledConnectors(
     connectors.push({
       name: 'calendar',
       summary:
-        'iCloud calendar, shared calendars included: tools `mcp__calendar__*`.',
+        'iCloud calendar, shared calendars included: tools `mcp__calendar__*`. Call `list_calendars` first and `list_events` with the `calendarUrl` of each real calendar: without it the tool reads the account root and its `inbox` and `outbox`, which are not calendars, and fails.',
       server: {
         type: 'stdio',
         // Claude Code starts the server outside the sandbox in the folder of the session, and npx
