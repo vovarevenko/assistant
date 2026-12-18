@@ -219,6 +219,11 @@ export function executorPrompt(
   ].join('\n\n')
 }
 
+/** How the model writes the changelog of an update for the restart notice. */
+export function changelogPrompt(config: Config): string {
+  return template(config, 'changelog', commonValues(config))
+}
+
 /** Prompt of a subagent defined in `prompts/<name>.md`. */
 export function subagentPrompt(
   config: Config,

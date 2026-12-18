@@ -165,7 +165,7 @@ test('the version that brings the taking up takes up the turns its own restart h
   store.close()
 
   // The database as the version before this one left it, before the time of the owner's last
-  // message, which came after it, too.
+  // message and the announced versions, which came after it, too.
   const db = new DatabaseSync(path)
   const { user_version: version } = db.prepare('PRAGMA user_version').get() as {
     user_version: number
@@ -173,7 +173,7 @@ test('the version that brings the taking up takes up the turns its own restart h
   db.exec(`ALTER TABLE sessions DROP COLUMN resume;
     ALTER TABLE sessions DROP COLUMN resume_origin;
     ALTER TABLE sessions DROP COLUMN last_request_at;
-    PRAGMA user_version = ${String(version - 2)};`)
+    PRAGMA user_version = ${String(version - 3)};`)
   db.close()
 
   const upgraded = new Store(path)

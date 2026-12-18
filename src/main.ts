@@ -1,8 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 
+import { changelogWriter } from './agent/changelog.ts'
 import { launcherPath } from './agent/options.ts'
 import { runAsUser } from './agent/spawn.ts'
+import {
+  announceRestart,
+  commitsBetween,
+  headRevision,
+  short,
+} from './announce.ts'
 import { type Config, ConfigError, loadConfigs } from './config.ts'
 import { startHttp } from './http.ts'
 import { Limits } from './limits.ts'
@@ -41,9 +48,6 @@ function takeMarker(
     rmSync(path, { force: true })
   }
 }
-
-const short = (revision: string | undefined) =>
-  revision ? `\`${revision.slice(0, 7)}\`` : '?'
 
 /**
  * Makes the folders Claude Code keeps for each realm, as the unix user that uses them. A sandbox
@@ -288,32 +292,36 @@ async function main(): Promise<void> {
   rmSync(join(config.paths.state, 'update.failures'), { force: true })
   // Turns the restart cut short are taken up, the deploy that caused it hears how it ended, and
   // inputs the stopping gateway kept are handed on.
-  if (rolledBack) {
-    const failed = short(rolledBack.failed)
-    const restored = short(rolledBack.restored)
-    const reported = sessions.resumeAfterRestart(
-      `the new version ${failed} did not start, the gateway went back to ${restored}.`,
+  if (rolledBack)
+    sessions.resumeAfterRestart(
+      `the new version ${short(rolledBack.failed)} did not start, the gateway went back to ${short(rolledBack.restored)}.`,
     )
-    if (!reported) {
-      await sessions.notify(
-        `⚠️ ${t('update.rolledBack', { failed, restored })}`,
-      )
-    }
-  } else if (updated) {
-    const previous = short(updated.previous)
-    const current = short(updated.current)
-    const reported = sessions.resumeAfterRestart(
-      `the update was applied: ${previous} → ${current}.`,
+  else if (updated)
+    sessions.resumeAfterRestart(
+      `the update was applied: ${short(updated.previous)} → ${short(updated.current)}.`,
     )
-    if (!reported) {
-      await sessions.notify(t('update.applied', { previous, current }), {
-        silent: true,
-      })
-    }
-  } else sessions.resumeAfterRestart()
+  else sessions.resumeAfterRestart()
   // A restart for any other reason must not be mistaken for the end of a deploy, and a deploy
   // the restart cut short in another realm has nothing left to report to.
   sessions.forgetDeploys()
+  // Every realm hears of the restart in its background thread, whether or not a deploy session
+  // heard of it too. The changelog takes a model request: the bot does not wait for it.
+  const current = await headRevision(config.rootDir)
+  void announceRestart({
+    realms: realms.all.map(realm => ({
+      key: realm.key,
+      chatId: realm.config.telegram.primaryUserId,
+    })),
+    store,
+    notify: (markdown, options) => sessions.notify(markdown, options),
+    current,
+    updatedFrom: rolledBack ? undefined : updated?.previous,
+    rolledBack,
+    commits: (since, until) => commitsBetween(config.rootDir, since, until),
+    changelog: changelogWriter(config, limits),
+  }).catch((error: unknown) => {
+    log.error('the restart notice failed', { error })
+  })
   await Promise.all(
     trackers.all
       .filter(tracker => !tracker.auth.installed)

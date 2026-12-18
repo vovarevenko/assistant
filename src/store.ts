@@ -235,6 +235,14 @@ const MIGRATIONS: string[] = [
       AND last_activity_at > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 900000;
   `,
   `ALTER TABLE sessions ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0;`,
+  // The restart notice tells each realm what changed since the version it heard of last (see
+  // `announcedKey`). Before, it reached the main realm alone, and not always: every realm of a
+  // database from then hears of what came after fc96a30. A new database has no realm to start.
+  `
+  INSERT OR IGNORE INTO kv (key, value)
+    SELECT 'announced:' || realm, '"fc96a30e092005a2e8f6e66dc1845440834f9256"'
+    FROM sessions GROUP BY realm;
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([

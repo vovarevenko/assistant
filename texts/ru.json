@@ -131,6 +131,9 @@
   "task.noText": "Без текста.",
 
   "update.applied": "Обновление применено: {previous} → {current}.",
+  "update.appliedChanges": "Обновление применено: {previous} → {current}:",
+  "update.moreChanges": "…и ещё {count}",
+  "update.restarted": "Шлюз перезапущен, версия {current}.",
   "update.rolledBack": "Новая версия {failed} не запустилась, шлюз вернулся на {restored}.",
   "restart.deferred": "⏳ Я обновляюсь и жду, пока закончат: {threads}. Это не дольше {minutes} мин. Сообщение получил, отвечу сразу после обновления.",
   "restart.deferredElsewhere": "⏳ Я обновляюсь, это займёт не дольше {minutes} мин. Сообщение получил, отвечу сразу после обновления.",
