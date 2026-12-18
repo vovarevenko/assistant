@@ -214,6 +214,13 @@ const HISTORY_LOST =
  */
 const NOT_FOUND = /\bNo (?:conversation|message) found with\b/u
 const backgroundKey = (chatId: number) => `background:${String(chatId)}`
+
+/** Whether Telegram refused a message because its thread no longer exists. */
+const threadGone = (error: unknown): boolean =>
+  error instanceof Error &&
+  /message thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/iu.test(
+    error.message,
+  )
 /** The session a running deploy reports to, one per realm: deploys of two realms may overlap. */
 const deployKey = (realm: string) =>
   realm === MAIN_REALM ? 'deploy:origin' : `deploy:origin:${realm}`
@@ -1498,23 +1505,43 @@ export class Sessions {
   /**
    * A message from the gateway itself, in the background thread of the account that
    * administers the instance: the primary account of the main realm. `chatId` sends it to the
-   * primary account of another realm instead, about a matter of that realm.
+   * primary account of another realm instead, about a matter of that realm. False when the
+   * message did not reach Telegram.
    */
   async notify(
     markdown: string,
     options: { silent?: boolean; chatId?: number } = {},
-  ): Promise<void> {
-    try {
-      await this.transport.send(
-        await this.backgroundTarget(
-          options.chatId ?? this.config.telegram.primaryUserId,
-        ),
-        markdown,
-        { silent: options.silent },
-      )
-    } catch (error) {
-      log.error('cannot notify the owner', { error })
+  ): Promise<boolean> {
+    const chatId = options.chatId ?? this.config.telegram.primaryUserId
+    for (const again of [false, true]) {
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- the second attempt follows a failed first
+        const target = await this.backgroundTarget(chatId)
+        // oxlint-disable-next-line no-await-in-loop -- the second attempt follows a failed first
+        await this.transport.send(target, markdown, { silent: options.silent })
+        return true
+      } catch (error) {
+        // A background thread the owner deleted in Telegram would swallow every notice: the
+        // next one opens a new thread.
+        // oxlint-disable-next-line no-await-in-loop -- the second attempt follows a failed first
+        if (!again && threadGone(error) && (await this.dropBackground(chatId)))
+          continue
+        log.error('cannot notify the owner', { error })
+        return false
+      }
     }
+    return false
+  }
+
+  /** Forgets the background thread of `chatId`; false when there was none. */
+  private async dropBackground(chatId: number): Promise<boolean> {
+    const known = this.store.kvGet<string>(backgroundKey(chatId))
+    if (!known) return false
+    this.store.kvDelete(backgroundKey(chatId))
+    const session = this.store.getSession(known)
+    if (session) await this.remove(session)
+    log.warn('the background thread is gone, a new one is opened', { chatId })
+    return true
   }
 
   // --- Management -------------------------------------------------------------------------

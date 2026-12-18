@@ -144,7 +144,7 @@ export class TaskRunner {
   }
 
   /** A message from the gateway to the primary account of the realm. */
-  private notify(markdown: string, silent = false): Promise<void> {
+  private notify(markdown: string, silent = false): Promise<boolean> {
     return this.deps.sessions.notify(markdown, {
       silent,
       chatId: this.deps.config.telegram.primaryUserId,

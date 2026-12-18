@@ -37,6 +37,7 @@ import { type SessionRow, Store } from '../src/store.ts'
 import { splitText } from '../src/telegram/transport.ts'
 import { t } from '../src/texts.ts'
 import { sessionCard } from '../src/tools.ts'
+import type { ChatTarget, SendOptions } from '../src/transport.ts'
 import {
   FakeTransport,
   OTHER_REALM_ID,
@@ -2716,5 +2717,34 @@ test('an assistant session in a thread Telegram opened marks it, one in a thread
     transport.marked,
     [40, 41],
     'an executor thread is left alone',
+  )
+})
+
+test('a background thread the owner deleted gives way to a new one', async () => {
+  const { store, transport, sessions } = await setup()
+  await sessions.notify('first')
+  const [gone] = transport.sent.map(sent => sent.target.threadId)
+  const send = transport.send.bind(transport)
+  transport.send = (
+    target: ChatTarget,
+    markdown: string,
+    options?: SendOptions,
+  ) =>
+    target.threadId === gone
+      ? Promise.reject(
+          new Error(
+            "Call to 'sendMessage' failed! (400: Bad Request: message thread not found)",
+          ),
+        )
+      : send(target, markdown, options)
+  assert.equal(await sessions.notify('second'), true)
+  const last = transport.sent.at(-1)
+  assert.equal(last?.markdown, 'second')
+  assert.notEqual(last.target.threadId, gone)
+  assert.ok(gone !== undefined && gone !== null)
+  assert.ok(transport.deletedThreads.includes(gone))
+  assert.equal(
+    store.listSessions().filter(session => session.thread_id === gone).length,
+    0,
   )
 })
