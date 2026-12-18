@@ -13,7 +13,7 @@ import type { Realms } from '../realms.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
-import { STATUS_REQUEST } from '../summary.ts'
+import { statusRequest } from '../summary.ts'
 import { t } from '../texts.ts'
 import type { ChatTarget } from '../transport.ts'
 import { describeStranger, senderId } from './access.ts'
@@ -521,7 +521,7 @@ export function attachHandlers(
     if (current && current.kind !== 'assistant') {
       return answer(ctx, `${quick}\n\n${t('status.notAssistant')}`)
     }
-    await sessions.receive({ ...message, text: STATUS_REQUEST })
+    await sessions.receive({ ...message, text: statusRequest() })
     return answer(ctx, quick)
   })
 

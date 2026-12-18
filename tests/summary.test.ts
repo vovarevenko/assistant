@@ -6,7 +6,7 @@ import { type SessionRow, Store, type TaskRow } from '../src/store.ts'
 import {
   quickSummary,
   type QuickSummaryInput,
-  STATUS_REQUEST,
+  statusRequest,
 } from '../src/summary.ts'
 
 const HOUR = 3_600_000
@@ -438,7 +438,7 @@ test('the work block leaves out the sessions that make a summary, the asking one
   const work = executor(store, 'blog · шапка')
   const self = sessionAsking(store, 'Сводка', '')
   const command = sessionAsking(store, '/status', '')
-  store.updateSession(command.id, { last_request: STATUS_REQUEST })
+  store.updateSession(command.id, { last_request: statusRequest() })
   for (const row of [self, command])
     store.updateSession(row.id, { turn_status: '' })
   const daily = task(

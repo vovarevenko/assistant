@@ -51,7 +51,7 @@ import type { SessionRow, Store } from '../store.ts'
 import {
   quickSummary,
   type RestartWait,
-  STATUS_REQUEST,
+  statusRequest,
   threadName,
 } from '../summary.ts'
 import { t } from '../texts.ts'
@@ -1820,7 +1820,7 @@ export class Sessions {
     if (
       input.origin !== 'owner' ||
       input.continued ||
-      input.text === STATUS_REQUEST ||
+      input.text === statusRequest() ||
       !target ||
       this.stopping ||
       this.toldDeferred.has(session.id)

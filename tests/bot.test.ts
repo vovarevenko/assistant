@@ -10,7 +10,7 @@ import { Limits } from '../src/limits.ts'
 import { createRealm, Realms } from '../src/realms.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
-import { STATUS_REQUEST } from '../src/summary.ts'
+import { statusRequest } from '../src/summary.ts'
 import {
   attachHandlers,
   CLEANUP_REQUEST,
@@ -317,9 +317,15 @@ test('/status answers what the gateway knows and starts the assistant on the res
   })
 
   await bot.handleUpdate(command('/status'))
-  assert.deepEqual(received, [STATUS_REQUEST])
-  assert.ok(!STATUS_REQUEST.startsWith('/'))
-  assert.ok(STATUS_REQUEST.includes('`status` skill'), 'it names the skill')
+  assert.deepEqual(received, [statusRequest()])
+  const request = statusRequest()
+  assert.ok(!request.startsWith('/'))
+  assert.ok(request.includes('`status` skill'), 'it names the skill')
+  assert.ok(request.includes('`status_summary`'), 'it forbids the gateway part')
+  assert.ok(
+    request.includes(t('status.nothingNew')),
+    'it gives the sentence for an empty rest',
+  )
   const quick = transport.sent.at(-1)?.markdown ?? ''
   assert.ok(quick.includes(t('summary.needs')))
   assert.ok(

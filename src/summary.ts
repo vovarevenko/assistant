@@ -39,11 +39,21 @@ const CLOSED_STATES = new Set(['completed', 'canceled'])
 const SUMMARY_TASK = '`status`'
 
 /**
- * What `/status` hands to the assistant. The gateway sends the part it computes itself at the
- * same moment, so the assistant makes only what needs a model.
+ * What `/status` hands to the assistant. The skill describes one full summary in one message;
+ * the split into two messages is a trait of this command alone and lives only here: the
+ * gateway sends the part it computes itself at the same moment, and the assistant answers with
+ * the rest. The owner's text for an empty rest comes from the texts, so the request is built
+ * on demand.
  */
-export const STATUS_REQUEST =
-  'The owner sent the /status command. The gateway has already sent the part it computes itself (date, questions of sessions, schedule, limit). Make only the part that needs you, following the `status` skill in its /status mode.'
+export function statusRequest(): string {
+  return [
+    'The owner sent the /status command. Make the summary by the `status` skill, with these changes.',
+    'The gateway has already sent its part in a separate message: the date with the limit line, the questions of sessions, the sessions at work and the schedule. Do not call `status_summary` and leave all of that out of your answer.',
+    'Answer with one message of only the part that needs you: the block of what the owner has to do, with the items from mail only (numbered from 1; the questions of sessions are not yours), then the GitHub block, the mail block and the calendar blocks.',
+    'Leave out the empty blocks. If all of them are empty, answer with only this sentence, as it is: ' +
+      `"${t('status.nothingNew')}"`,
+  ].join(' ')
+}
 
 /** A graceful stop under way: when it began, how long it waits at most, and for which sessions. */
 export interface RestartWait {
@@ -130,7 +140,7 @@ export function threadName(
  * `status` skill. Its turn is the summary being made, not work to report in it.
  */
 export function makesSummary(session: SessionRow, tasks: TaskRow[]): boolean {
-  if (session.last_request === STATUS_REQUEST) return true
+  if (session.last_request === statusRequest()) return true
   const task = session.task_id
     ? tasks.find(row => row.id === session.task_id)
     : undefined
