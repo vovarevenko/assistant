@@ -643,6 +643,9 @@ export class Sessions {
       keepAliveMs: this.config.sessions.keepAliveSeconds * 1000,
       draftId,
       target: () => {
+        // Drafts belong to the conversations of the owner with the assistant: an executor reports
+        // in finished messages, and a draft that hangs while it waits blocks the chat.
+        if (session.kind === 'executor') return undefined
         const current = this.store.getSession(session.id)
         return current ? this.target(current) : undefined
       },
