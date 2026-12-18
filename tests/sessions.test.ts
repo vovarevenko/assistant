@@ -758,6 +758,36 @@ test('a session card shows the declared status, who started it and what the owne
   )
 })
 
+test('a session card tells a question the owner has written after as answered', async () => {
+  const { store, home } = await setup()
+  const now = Date.UTC(2026, 11, 20)
+  const idle = {
+    running: false,
+    queued: false,
+    awaitingApproval: false,
+    deploying: false,
+    busyChildren: [],
+  }
+  const session = store.createSession({ kind: 'assistant', cwd: home.dir })
+  store.updateSession(session.id, {
+    last_turn: 'ok',
+    turn_status: 'question',
+    turn_note: 'did the icon appear?',
+    last_activity_at: now - 60_000,
+  })
+  const card = () => {
+    const row = store.getSession(session.id)
+    assert.ok(row)
+    return sessionCard(row, idle, undefined, 30, now)
+  }
+  assert.match(card(), /question to the owner: did the icon appear\?\n/)
+  store.updateSession(session.id, { last_request_at: now - 30_000 })
+  assert.match(
+    card(),
+    /question to the owner: did the icon appear\?; the owner has written to the session since, so it counts as answered/,
+  )
+})
+
 // --- Realms -------------------------------------------------------------------------------
 
 /** A gateway with the main realm and one more, whose turns are recorded instead of run. */

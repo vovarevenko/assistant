@@ -316,6 +316,7 @@ test('tasks cached before realms had trackers belong to the main realm', () => {
     ALTER TABLE sessions DROP COLUMN task_run;
     ALTER TABLE sessions DROP COLUMN resume;
     ALTER TABLE sessions DROP COLUMN resume_origin;
+    ALTER TABLE sessions DROP COLUMN last_request_at;
     PRAGMA user_version = 6;
   `)
   db.close()
@@ -353,6 +354,7 @@ test('sessions of earlier task runs learn how their run was reported', () => {
     ALTER TABLE sessions DROP COLUMN task_run;
     ALTER TABLE sessions DROP COLUMN resume;
     ALTER TABLE sessions DROP COLUMN resume_origin;
+    ALTER TABLE sessions DROP COLUMN last_request_at;
     PRAGMA user_version = 7;
   `)
   db.close()

@@ -541,10 +541,12 @@ export class Sessions {
    * once the clone is done.
    */
   dispatch(session: SessionRow, input: TurnInput, cloned = false): void {
-    // Kept apart from the transcript, so that a turn cut short still shows what was asked.
+    // Kept apart from the transcript, so that a turn cut short still shows what was asked. The
+    // time tells a question of the last turn the owner has answered from one still open.
     if (input.origin === 'owner' && !cloned && !input.continued)
       this.store.updateSession(session.id, {
         last_request: clip(input.text, REQUEST_LIMIT),
+        last_request_at: Date.now(),
       })
     // A stopping gateway starts no turn and lets no running one grow: what comes waits for the
     // next start, so the restart waits only for the work it found.

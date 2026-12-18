@@ -5,7 +5,7 @@ import {
   shouldDrainIdle,
 } from './limits.ts'
 import { parseTask } from './linear/meta.ts'
-import type { SessionRow, TaskRow } from './store.ts'
+import { awaitsAnswer, type SessionRow, type TaskRow } from './store.ts'
 import { t } from './texts.ts'
 import { wallClock, zonedToEpoch } from './time.ts'
 
@@ -144,14 +144,15 @@ const answeredByOwner = (session: SessionRow) =>
 
 /**
  * Sessions whose last turn asked the owner something and are still waiting for it: the thread
- * (a link when there is one, else its title) and the question.
+ * (a link when there is one, else its title) and the question. A question the owner has written
+ * after is answered, however the turn on that message goes.
  */
 function questions(input: QuickSummaryInput): string[] {
   const freshSince = input.now - QUESTION_TTL_HOURS * HOUR
   return input.sessions
     .filter(
       session =>
-        session.turn_status === 'question' &&
+        awaitsAnswer(session) &&
         session.id !== input.self?.id &&
         answeredByOwner(session) &&
         session.last_activity_at >= freshSince,

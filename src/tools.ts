@@ -13,7 +13,7 @@ import type { Home } from './home.ts'
 import { parseTask, renderMeta } from './linear/meta.ts'
 import type { Projects } from './projects.ts'
 import type { SessionActivity, Sessions } from './sessions/service.ts'
-import type { SessionRow, TaskRow } from './store.ts'
+import { awaitsAnswer, type SessionRow, type TaskRow } from './store.ts'
 import type { Tasks } from './tasks.ts'
 
 /**
@@ -172,7 +172,11 @@ function statusLine(session: SessionRow, tasks: Tasks | undefined): string {
     case 'done':
       return 'status of the last turn: done'
     case 'question':
-      return `status of the last turn: question to the owner${note}`
+      return `status of the last turn: question to the owner${note}${
+        awaitsAnswer(session)
+          ? ''
+          : '; the owner has written to the session since, so it counts as answered'
+      }`
     case 'waiting': {
       const refs = session.waiting_tasks
         .split(',')

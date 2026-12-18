@@ -53,6 +53,11 @@ export interface SessionRow {
   /** The latest message of the owner in this session, so an unfinished turn still shows what was asked. */
   last_request: string
   /**
+   * When the owner last wrote to the session, kept or not; 0 before the first message. A question
+   * the last turn asked before it counts as answered, even while no turn has ended on it.
+   */
+  last_request_at: number
+  /**
    * Whether the parent heard how the last turn ended: `pending` — the gateway sent it the event,
    * `accepted` — the parent finished a turn on it; empty when the last turn was not reported.
    */
@@ -74,6 +79,15 @@ export interface SessionRow {
   created_at: number
   last_activity_at: number
 }
+
+/**
+ * Whether the last turn of a session asked the owner something they have not written since. A
+ * message that came after the question answers it, though the turn on it may still run, wait for
+ * a restart or be lost; one that came within the turn that asked does not.
+ */
+export const awaitsAnswer = (session: SessionRow): boolean =>
+  session.turn_status === 'question' &&
+  session.last_request_at <= session.last_activity_at
 
 export interface MessageRow {
   chat_id: number
@@ -220,6 +234,7 @@ const MIGRATIONS: string[] = [
     WHERE status != 'deleted' AND last_turn = 'interrupted'
       AND last_activity_at > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 900000;
   `,
+  `ALTER TABLE sessions ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -244,6 +259,7 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'turn_note',
   'waiting_tasks',
   'last_request',
+  'last_request_at',
   'handoff',
   'task_run',
   'resume',

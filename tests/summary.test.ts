@@ -167,6 +167,25 @@ test('a question older than twelve hours is not listed', () => {
   assert.equal(summary({ sessions: [stale] }), '18 декабря, пятница')
 })
 
+test('a question the owner has written after is answered, one they wrote within its turn is not', () => {
+  const store = new Store(':memory:')
+  // The owner answered, and the turn on the answer still runs, waits for a restart or was lost.
+  const answered = sessionAsking(store, 'Иконки', 'появилась иконка?')
+  store.updateSession(answered.id, { last_request_at: NOW - HOUR / 2 })
+  // The owner wrote while the turn that asked was still at work: the question came after.
+  const asked = sessionAsking(store, 'Выкладка', 'выложить?')
+  store.updateSession(asked.id, { last_request_at: NOW - 2 * HOUR })
+  const sessions = [answered, asked].map(row => {
+    const current = store.getSession(row.id)
+    assert.ok(current)
+    return current
+  })
+  assert.equal(
+    needs(summary({ sessions })),
+    'Нужно от тебя:\n1. «Выкладка»: выложить?',
+  )
+})
+
 const days = (text: string) => text.split('\n\n').slice(1)
 
 test('the schedule is split by days: today and tomorrow whole, then up to ten runs, a week ahead', () => {
