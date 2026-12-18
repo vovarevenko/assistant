@@ -62,6 +62,8 @@ async function setup(overrides: Record<string, string> = {}) {
     limits: new Limits(store),
     realms,
   })
+  // The real dispatch starts Claude Code; a test that needs it binds `Sessions.prototype.dispatch`.
+  sessions.dispatch = () => undefined
   return { config, store, transport, home, projects, sessions }
 }
 
