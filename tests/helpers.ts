@@ -148,6 +148,10 @@ export class FakeTransport implements Transport {
     return Promise.resolve()
   }
 
+  typing(): Promise<void> {
+    return Promise.resolve()
+  }
+
   sendFile(): Promise<number> {
     this.nextMessage += 1
     return Promise.resolve(this.nextMessage)

@@ -68,16 +68,19 @@ export interface LiveSessionOptions {
 }
 
 const DRAFT_INTERVAL_MS = 1_500
+/** Telegram shows the typing indicator for about 5 seconds: it is renewed a little sooner. */
+const TYPING_INTERVAL_MS = 4_000
 const DRAFT_TEXT_LIMIT = 3_500
 
 /**
- * Keeps the ephemeral "answer in progress" draft in the chat up to date. A body is sent only
- * when it changes: the client retypes a resent draft letter by letter and swaps its send button
- * for "Stop", so an unchanged draft is left to disappear on its own after 30 seconds.
+ * Keeps the ephemeral "answer in progress" draft in the chat up to date. Only the text of the
+ * answer is shown: no draft appears before the first text, and tool calls do not touch it. A
+ * body is sent only when it changes: the client retypes a resent draft letter by letter and
+ * swaps its send button for "Stop", so an unchanged draft is left to disappear on its own after
+ * 30 seconds.
  */
 export class DraftStream {
   private text = ''
-  private status = ''
   private sent: string | null = null
   private timer: NodeJS.Timeout | null = null
   private readonly send: (body: string) => Promise<void>
@@ -97,10 +100,6 @@ export class DraftStream {
     this.text = text
   }
 
-  setStatus(status: string): void {
-    this.status = status
-  }
-
   stop(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
@@ -111,31 +110,18 @@ export class DraftStream {
       this.text.length > DRAFT_TEXT_LIMIT
         ? `…${this.text.slice(-DRAFT_TEXT_LIMIT)}`
         : this.text
-    return [text.trim(), this.status ? `_${this.status}_` : '']
-      .filter(Boolean)
-      .join('\n\n')
+    return text.trim()
   }
 
   private flush(): void {
     const body = this.body()
-    if (body === this.sent) return
+    if (body === this.sent || (body === '' && this.sent === null)) return
     this.sent = body
     // A draft is a preview: a failed update is not worth interrupting the turn for.
     this.send(body).catch((error: unknown) => {
       log.debug('draft update failed', { error })
     })
   }
-}
-
-/**
- * The draft line for a running tool: `mcp__calendar__list_events` becomes `list events…`.
- * The name is the model's input to the chat, and the draft is Markdown: it is escaped, or its
- * underscores would turn into emphasis and eat themselves.
- */
-export function toolStatus(toolName: string | undefined): string {
-  const tool = (toolName ?? '').split('__').at(-1)?.replaceAll('_', ' ').trim()
-  const words = tool === undefined || tool === '' ? 'tool' : tool
-  return `${words.replaceAll(/[\\`*_{}[\]()#+\-.!|~>=<]/g, '\\$&')}…`
 }
 
 interface StreamEvent {
@@ -199,6 +185,7 @@ export class LiveSession {
   private idleTimer: NodeJS.Timeout | null = null
   private stream: Query | null = null
   private draft: DraftStream | null = null
+  private typing: NodeJS.Timeout | null = null
   private closed = false
   private started = false
   private interrupted = false
@@ -313,6 +300,25 @@ export class LiveSession {
       this.opts.transport.draft(target, this.opts.draftId, body),
     )
     this.draft.start()
+    this.startTyping(target)
+  }
+
+  /** Shows "typing…" for the whole turn, tool calls and thinking included. */
+  private startTyping(target: ChatTarget): void {
+    this.stopTyping()
+    const send = () => {
+      // The indicator is a hint: a failed one is not worth interrupting the turn for.
+      this.opts.transport.typing(target).catch((error: unknown) => {
+        log.debug('typing update failed', { error })
+      })
+    }
+    send()
+    this.typing = setInterval(send, TYPING_INTERVAL_MS)
+  }
+
+  private stopTyping(): void {
+    if (this.typing) clearInterval(this.typing)
+    this.typing = null
   }
 
   private async run(): Promise<void> {
@@ -331,6 +337,7 @@ export class LiveSession {
     } finally {
       this.closed = true
       this.draft?.stop()
+      this.stopTyping()
       if (this.idleTimer) clearTimeout(this.idleTimer)
       this.opts.onClosed()
     }
@@ -395,13 +402,9 @@ export class LiveSession {
         if (this.draftSplit) this.blockText = ''
         else if (this.blockText) this.blockText += '\n\n'
         this.draftSplit = false
-        this.draft.setStatus('')
       } else if (event.content_block?.type === 'tool_use') {
-        // The end-of-turn tools are bookkeeping, not work worth a line in the draft.
-        if (splitsAnswer(event.content_block.name)) {
-          this.draftSplit = true
-          this.draft.setStatus(toolStatus(event.content_block.name))
-        }
+        // The draft shows no tool: the typing indicator covers the work.
+        if (splitsAnswer(event.content_block.name)) this.draftSplit = true
       }
     } else if (
       event.type === 'content_block_delta' &&
@@ -415,6 +418,7 @@ export class LiveSession {
   private async endTurn(ok: boolean, text: string): Promise<void> {
     this.draft?.stop()
     this.draft = null
+    this.stopTyping()
     const inputs = this.inflight.splice(0)
     const failed = !ok && !this.interrupted
     const outcome: TurnOutcome = {

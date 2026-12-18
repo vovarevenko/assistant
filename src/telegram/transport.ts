@@ -247,17 +247,17 @@ export class TelegramTransport implements Transport {
     )
   }
 
+  async typing(target: ChatTarget): Promise<void> {
+    await this.bot.api.sendChatAction(target.chatId, 'typing', thread(target))
+  }
+
   async draft(
     target: ChatTarget,
     draftId: number,
     markdown: string,
   ): Promise<void> {
     const other = { ...thread(target), can_stop: true }
-    if (!markdown) {
-      // An empty draft shows the "thinking" placeholder.
-      await this.bot.api.sendMessageDraft(target.chatId, draftId, '', other)
-      return
-    }
+    if (!markdown) return
     try {
       await this.bot.api.sendRichMessageDraft(
         target.chatId,

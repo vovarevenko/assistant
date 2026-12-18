@@ -57,6 +57,8 @@ export interface Transport {
   ): Promise<void>
   /** Shows or updates an ephemeral draft of the answer being generated. */
   draft(target: ChatTarget, draftId: number, markdown: string): Promise<void>
+  /** Shows the "typing…" indicator; the platform keeps it for a few seconds only. */
+  typing(target: ChatTarget): Promise<void>
   /** Sends a file read beforehand: a path read again later could lead elsewhere by then. */
   sendFile(
     target: ChatTarget,
