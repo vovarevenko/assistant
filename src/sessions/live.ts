@@ -50,7 +50,10 @@ export interface LiveSessionOptions {
   /** How long the process stays warm after a turn, waiting for a follow-up. */
   keepAliveMs: number
   draftId: number
-  /** Where drafts go right now; `undefined` for a session without a chat. */
+  /**
+   * Where drafts go right now; `undefined` for a session without a chat and for one that shows
+   * no drafts.
+   */
   target(): ChatTarget | undefined
   historyNotice(): string | undefined
   /** Told of the conversation and the folder of each start Claude Code reports. */
@@ -60,16 +63,17 @@ export interface LiveSessionOptions {
 }
 
 const DRAFT_INTERVAL_MS = 1_500
-/** A draft disappears after 30 seconds without an update. */
-const DRAFT_REFRESH_MS = 20_000
 const DRAFT_TEXT_LIMIT = 3_500
 
-/** Keeps the ephemeral "answer in progress" draft in the chat up to date. */
-class DraftStream {
+/**
+ * Keeps the ephemeral "answer in progress" draft in the chat up to date. A body is sent only
+ * when it changes: the client retypes a resent draft letter by letter and swaps its send button
+ * for "Stop", so an unchanged draft is left to disappear on its own after 30 seconds.
+ */
+export class DraftStream {
   private text = ''
   private status = ''
-  private sent = ''
-  private sentAt = 0
+  private sent: string | null = null
   private timer: NodeJS.Timeout | null = null
   private readonly send: (body: string) => Promise<void>
 
@@ -109,10 +113,8 @@ class DraftStream {
 
   private flush(): void {
     const body = this.body()
-    const now = Date.now()
-    if (body === this.sent && now - this.sentAt < DRAFT_REFRESH_MS) return
+    if (body === this.sent) return
     this.sent = body
-    this.sentAt = now
     // A draft is a preview: a failed update is not worth interrupting the turn for.
     this.send(body).catch((error: unknown) => {
       log.debug('draft update failed', { error })
