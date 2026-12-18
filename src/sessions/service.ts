@@ -189,6 +189,19 @@ const answerKey = (sessionId: string) => `answer:${sessionId}`
 /** Set when the conversation of a session starts over without its history. */
 const lostKey = (sessionId: string) => `lost:${sessionId}`
 
+/** Marks a session the gateway opened for the thread of one of its commands. */
+const commandKey = (sessionId: string) => `command:${sessionId}`
+
+/** How a gateway command ended, for the session of its thread. */
+export interface CommandOutcome {
+  /** `done` when left out: the command has nothing more to do. */
+  status?: 'done' | 'question' | 'waiting'
+  /** For `question` and `waiting`: what is asked or awaited, in one line. */
+  note?: string
+  /** The command failed: the owner should hear why. */
+  failed?: boolean
+}
+
 /** Opens the first input of a conversation that started over without its history. */
 const HISTORY_LOST =
   '[The earlier history of this session is unavailable: its conversation could not be taken up again.]'
@@ -1492,6 +1505,7 @@ export class Sessions {
     this.store.kvDelete(forkKey(session.id))
     this.store.kvDelete(answerKey(session.id))
     this.store.kvDelete(lostKey(session.id))
+    this.store.kvDelete(commandKey(session.id))
     if (session.chat_id !== null && session.thread_id !== null) {
       await this.transport
         .deleteThread(session.chat_id, session.thread_id)
@@ -1589,6 +1603,87 @@ export class Sessions {
 
   // --- Commands ---------------------------------------------------------------------------
 
+  /**
+   * The session of the thread a gateway command came from. A command sent from the list of
+   * threads arrives in a thread Telegram opened for it, which no session has yet: it becomes an
+   * assistant session, so that the thread is listed, cleaned up and deleted like any other.
+   * Undefined in a chat without threads, where the answer goes to the chat itself.
+   */
+  commandSession(
+    ref: { chatId: number; threadId?: number; replyToMessageId?: number },
+    command: string,
+  ): SessionRow | undefined {
+    const known = this.sessionOf(ref)
+    if (known || ref.threadId === undefined) return known
+    const realm = this.realmOfChat(ref.chatId)
+    const created = this.store.createSession({
+      kind: 'assistant',
+      realm: realm.key,
+      cwd: realm.home.dir,
+      chatId: ref.chatId,
+      threadId: ref.threadId,
+      title: clip(command, TITLE_LIMIT) || t('session.new'),
+    })
+    this.store.updateSession(created.id, {
+      last_request: clip(command, REQUEST_LIMIT),
+    })
+    this.store.kvSet(commandKey(created.id), true)
+    log.info('thread of a command taken as a session', {
+      session: created.id,
+      threadId: ref.threadId,
+    })
+    return this.store.getSession(created.id)
+  }
+
+  /**
+   * Sends the answer of a gateway command. In a thread opened by the command, it is also stored
+   * as the outcome of the session, the way a turn of an agent is: the session list then tells a
+   * finished command from one that still waits. Once an agent works in the thread, its turns
+   * alone decide the state of the session.
+   */
+  async answerCommand(
+    target: ChatTarget,
+    markdown: string,
+    outcome: CommandOutcome & SendOptions = {},
+  ): Promise<void> {
+    const { status, note, failed, ...options } = outcome
+    await this.send(target, markdown, options)
+    this.noteCommand(target, markdown, { status, note, failed })
+  }
+
+  /** Stores how a command ended when the owner already sees it, as after a pressed button. */
+  noteCommand(
+    target: ChatTarget,
+    markdown: string,
+    outcome: CommandOutcome = {},
+  ): void {
+    const { status = 'done', note = '', failed = false } = outcome
+    if (target.threadId === undefined || target.threadId === null) return
+    const session = this.store.findSessionByThread(
+      target.chatId,
+      target.threadId,
+    )
+    if (
+      !session ||
+      !this.store.kvGet<boolean>(commandKey(session.id)) ||
+      session.claude_session_id !== null ||
+      session.status === 'running' ||
+      this.live.get(session.id)?.busy === true ||
+      this.waiting.some(entry => entry.sessionId === session.id)
+    )
+      return
+    this.store.updateSession(session.id, {
+      last_text: tail(markdown, LAST_TEXT_LIMIT),
+      summary: clip(markdown, SUMMARY_LIMIT),
+      // As after a turn of an agent, a failed one declares nothing.
+      last_turn: failed ? 'error' : 'ok',
+      turn_status: failed ? '' : status,
+      turn_note: failed || status === 'done' ? '' : clip(note, SUMMARY_LIMIT),
+      waiting_tasks: '',
+      last_activity_at: Date.now(),
+    })
+  }
+
   /** Opens another session in the project of the current thread. */
   async commandNew(message: InboundMessage, text: string): Promise<void> {
     const current = this.sessionOf(message)
@@ -1597,7 +1692,7 @@ export class Sessions {
       threadId: message.threadId,
     }
     if (!current?.project) {
-      await this.transport.send(reply, t('new.notProject'))
+      await this.answerCommand(reply, t('new.notProject'))
       return
     }
     let session: SessionRow
@@ -1610,9 +1705,10 @@ export class Sessions {
         chatId: message.chatId,
       })
     } catch (error) {
-      await this.transport.send(
+      await this.answerCommand(
         reply,
         t('session.startFailed', { reason: reasonOf(error) }),
+        { failed: true },
       )
       return
     }
@@ -1627,7 +1723,7 @@ export class Sessions {
       session.thread_id !== null
         ? this.transport.threadLink(session.thread_id)
         : undefined
-    await this.transport.send(
+    await this.answerCommand(
       reply,
       t('new.opened', {
         session: link ? `[${session.title}](${link})` : session.title,
@@ -1652,7 +1748,7 @@ export class Sessions {
       bound.role !== 'assistant' ||
       !bound.claude_uuid
     ) {
-      await this.transport.send(reply, t('fork.usage'))
+      await this.answerCommand(reply, t('fork.usage'))
       return
     }
     const title = clip(`⑂ ${source.title}`, TITLE_LIMIT)
@@ -1682,7 +1778,7 @@ export class Sessions {
     const link =
       threadId !== undefined ? this.transport.threadLink(threadId) : undefined
     if (link) {
-      await this.transport.send(
+      await this.answerCommand(
         reply,
         t('fork.opened', { session: `[${title}](${link})` }),
       )

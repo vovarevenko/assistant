@@ -425,11 +425,19 @@ export function attachHandlers(
   const answer = (ctx: Context, markdown: string) => {
     const message = ctx.message
     if (!message) return Promise.resolve()
-    return sessions.send(
+    return sessions.answerCommand(
       { chatId: message.chat.id, threadId: message.message_thread_id },
       markdown,
     )
   }
+  // A command sent from the list of threads comes in a thread Telegram opened for it. That
+  // thread becomes a session before the command runs, so that it is listed and deleted like any
+  // other, and the answer of the command tells the session list how it ended.
+  bot.command(['start', 'help', ...COMMANDS], async (ctx, next) => {
+    const message = ref(ctx)
+    if (message) sessions.commandSession(message, ctx.message?.text ?? '')
+    await next()
+  })
   bot.command(['start', 'help'], ctx => {
     const menu = commandMenu()
       .map(item => `- /${item.command} — ${item.description}`)
@@ -494,31 +502,39 @@ export function attachHandlers(
     const realm = realms.ofAccount(target.chatId)
     const card = realm?.projects.get(slug)
     if (!realm || !card)
-      return sessions.send(target, t('deploy.unknown', { slug }))
+      return sessions.answerCommand(target, t('deploy.unknown', { slug }))
     const command = card.deploy
     if (!command)
-      return sessions.send(target, t('deploy.noCommand', { project: slug }))
+      return sessions.answerCommand(
+        target,
+        t('deploy.noCommand', { project: slug }),
+      )
+    const question = t('deploy.confirm', { project: slug, command })
     const allowed = await sessions.approvals.request(
       target,
-      t('deploy.confirm', { project: slug, command }),
+      question,
       new AbortController().signal,
     )
-    if (!allowed) return undefined
+    if (!allowed) {
+      sessions.noteCommand(target, `${question}\n\n${t('approval.denied')}`)
+      return undefined
+    }
     const running = `${realm.key}:${slug}`
     if (deploying.has(running))
-      return sessions.send(target, t('deploy.busy', { project: slug }))
+      return sessions.answerCommand(target, t('deploy.busy', { project: slug }))
     deploying.add(running)
     try {
       let result: DeployResult
       try {
         result = await runTracked(realm.deployer, sessions, card, origin)
       } catch (error) {
-        await sessions.send(
+        await sessions.answerCommand(
           target,
           t('deploy.refused', {
             project: slug,
             reason: error instanceof Error ? error.message : String(error),
           }),
+          { failed: true },
         )
         return undefined
       }
@@ -530,7 +546,14 @@ export function attachHandlers(
               project: slug,
               code: String(result.code ?? '?'),
             })
-      await sessions.send(target, `${headline}${deployOutput(result.output)}`)
+      // A deploy that outlives the wait goes on without the gateway watching it.
+      await sessions.answerCommand(
+        target,
+        `${headline}${deployOutput(result.output)}`,
+        !result.finished
+          ? { status: 'waiting', note: headline }
+          : { failed: result.code !== 0 },
+      )
       return undefined
     } finally {
       deploying.delete(running)
@@ -549,10 +572,12 @@ export function attachHandlers(
       realms.ofAccount(message.chatId)?.projects.list() ?? []
     ).filter(card => card.deploy)
     if (candidates.length === 0) return answer(ctx, t('deploy.none'))
-    return sessions.send(message, t('deploy.choose'), {
+    return sessions.answerCommand(message, t('deploy.choose'), {
       buttons: candidates.map(card => [
         { text: shownTitle(card.title), data: `${DEPLOY_PREFIX}:${card.slug}` },
       ]),
+      status: 'question',
+      note: t('deploy.choose'),
     })
   })
 

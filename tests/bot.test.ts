@@ -422,7 +422,13 @@ test('a forward from a hidden account of another realm comes without the name of
 })
 
 /** A gateway with a bot whose Telegram calls are swallowed, for the `/deploy` tests. */
-async function deployFixture(refusal?: string) {
+async function deployFixture(
+  refusal?: string,
+  result: { finished: boolean; code: number | null } = {
+    finished: true,
+    code: 0,
+  },
+) {
   const config = testConfig()
   const store = new Store(':memory:')
   const transport = new FakeTransport()
@@ -431,12 +437,7 @@ async function deployFixture(refusal?: string) {
     run: (card: { slug: string }) => {
       ran.push(card.slug)
       if (refusal !== undefined) return Promise.reject(new Error(refusal))
-      return Promise.resolve({
-        finished: true,
-        code: 0,
-        output: 'all good',
-        logPath: '/log',
-      })
+      return Promise.resolve({ ...result, output: 'all good', logPath: '/log' })
     },
   } as unknown as Deployer
   const realms = testRealms(config, { deployer })
@@ -478,7 +479,8 @@ function deployCommand(
 ): Update {
   const update = message(from, { id: from, type: 'private' }, text)
   if (update.message) {
-    update.message.entities = [{ type: 'bot_command', offset: 0, length: 7 }]
+    const length = text.split(' ')[0]?.length ?? 0
+    update.message.entities = [{ type: 'bot_command', offset: 0, length }]
     if (threadId !== undefined) update.message.message_thread_id = threadId
   }
   return update
@@ -734,4 +736,128 @@ test('/deploy explains a project without a deploy command, an unknown project an
     t('deploy.unknown', { slug: 'ghost' }),
   )
   assert.deepEqual(ran, [])
+})
+
+test('/deploy sent from the list of threads makes its thread a session that ends done and goes with the thread', async () => {
+  const { bot, store, transport, sessions, ran, addProject } =
+    await deployFixture()
+  addProject('blog', 'echo hi')
+  // Telegram opened thread 42 for the command itself: the gateway has no session there yet.
+  await bot.handleUpdate(deployCommand('/deploy blog', 42))
+  await settle()
+  const [session] = sessions.list('main')
+  assert.ok(session, 'the thread of the command is a session')
+  assert.equal(session.thread_id, 42)
+  assert.equal(session.kind, 'assistant')
+  assert.equal(session.last_request, '/deploy blog')
+  assert.equal(session.last_turn, '', 'nothing has ended before the button')
+
+  const press = pressApproval(transport, true)
+  assert.ok(press)
+  await bot.handleUpdate(press)
+  await settle()
+  assert.deepEqual(ran, ['blog'])
+  assert.equal(transport.sent.at(-1)?.target.threadId, 42)
+  assert.equal(store.kvGet('deploy:origin'), undefined)
+  const ended = store.getSession(session.id)
+  assert.equal(ended?.last_turn, 'ok')
+  assert.equal(ended.turn_status, 'done')
+  assert.ok(ended.last_text.startsWith(t('deploy.done', { project: 'blog' })))
+  assert.equal(sessions.list('main').length, 1, 'one thread, one session')
+
+  await sessions.remove(sessions.resolve(session.id, 'main'))
+  assert.deepEqual(transport.deletedThreads, [42])
+  assert.equal(store.kvGet(`command:${session.id}`), undefined)
+})
+
+test('the thread of a failed, declined or unfinished /deploy tells how it ended', async () => {
+  const cases = [
+    {
+      fixture: await deployFixture('No folder'),
+      allow: true,
+      turn: 'error',
+      status: '',
+      text: t('deploy.refused', { project: 'blog', reason: 'No folder' }),
+    },
+    {
+      fixture: await deployFixture(undefined, { finished: true, code: 1 }),
+      allow: true,
+      turn: 'error',
+      status: '',
+      text: t('deploy.failed', { project: 'blog', code: '1' }),
+    },
+    {
+      fixture: await deployFixture(undefined, { finished: false, code: null }),
+      allow: true,
+      turn: 'ok',
+      status: 'waiting',
+      text: t('deploy.running', { project: 'blog', log: '/log' }),
+    },
+    {
+      fixture: await deployFixture(),
+      allow: false,
+      turn: 'ok',
+      status: 'done',
+      text: t('deploy.confirm', { project: 'blog', command: 'echo hi' }),
+    },
+  ]
+  for (const { fixture, allow, turn, status, text } of cases) {
+    const { bot, transport, sessions, addProject } = fixture
+    addProject('blog', 'echo hi')
+    // oxlint-disable-next-line no-await-in-loop -- each case is one deploy after another
+    await bot.handleUpdate(deployCommand('/deploy blog', 42))
+    // oxlint-disable-next-line no-await-in-loop -- the flow runs up to the button first
+    await settle()
+    const press = pressApproval(transport, allow)
+    assert.ok(press)
+    // oxlint-disable-next-line no-await-in-loop -- the button comes after the question
+    await bot.handleUpdate(press)
+    // oxlint-disable-next-line no-await-in-loop -- the deploy runs after the button
+    await settle()
+    const [session] = sessions.list('main')
+    assert.equal(session?.last_turn, turn, text)
+    assert.equal(session.turn_status, status, text)
+    assert.ok(session.last_text.startsWith(text), session.last_text)
+  }
+})
+
+test('/deploy without a project in a new thread waits there for the choice', async () => {
+  const { bot, sessions, addProject } = await deployFixture()
+  addProject('blog', 'echo hi')
+  await bot.handleUpdate(deployCommand('/deploy', 42))
+  const [session] = sessions.list('main')
+  assert.equal(session?.thread_id, 42)
+  assert.equal(session.turn_status, 'question')
+  assert.equal(session.turn_note, t('deploy.choose'))
+})
+
+test('other commands in a new thread make it a session too, and leave the state of an agent alone', async () => {
+  const { bot, store, transport, sessions } = await deployFixture()
+  await bot.handleUpdate(deployCommand('/status', 50))
+  const status = store.findSessionByThread(PRIMARY_ID, 50)
+  assert.ok(status, 'the thread of /status is a session')
+  assert.equal(status.turn_status, 'done')
+  assert.equal(status.last_request, '/status')
+
+  // In a chat without threads the answer goes to the chat, and there is no thread to keep.
+  await bot.handleUpdate(deployCommand('/help'))
+  assert.equal(sessions.list('main').length, 1)
+
+  // `/delete` in a thread nothing knew of takes the thread away.
+  await bot.handleUpdate(deployCommand('/delete', 60))
+  assert.ok(transport.deletedThreads.includes(60))
+  assert.equal(store.findSessionByThread(PRIMARY_ID, 60), undefined)
+
+  // A thread where an agent works keeps what its turns declared.
+  const agent = store.createSession({
+    kind: 'assistant',
+    cwd: '/w',
+    chatId: PRIMARY_ID,
+    threadId: 70,
+  })
+  await bot.handleUpdate(deployCommand('/status', 70))
+  const kept = store.getSession(agent.id)
+  assert.equal(kept?.last_turn, '')
+  assert.equal(kept.last_text, '')
+  assert.equal(kept.last_request, '')
 })
