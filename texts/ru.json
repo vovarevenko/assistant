@@ -130,8 +130,8 @@
   "task.stopped": "Работа остановлена.",
   "task.noText": "Без текста.",
 
-  "update.applied": "Обновление применено: {previous} → {current}.",
-  "update.appliedChanges": "Обновление применено: {previous} → {current}:",
+  "update.applied": "Обновление {previous} → {current}.",
+  "update.appliedChanges": "Обновление {previous} → {current}:",
   "update.moreChanges": "…и ещё {count}",
   "update.restarted": "Шлюз перезапущен, версия {current}.",
   "update.rolledBack": "Новая версия {failed} не запустилась, шлюз вернулся на {restored}.",

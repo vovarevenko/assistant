@@ -111,9 +111,9 @@ test('every realm hears in its background thread what changed since the version 
   ] as const)
     assert.deepEqual(received(chatId), [
       [
-        `Обновление применено: \`${since}\` → \`ccccccc\`:`,
-        '1. Расписание в сводке идёт целыми днями.',
-        '2. Задача про `/status` считается сводкой.',
+        `Обновление \`${since}\` → \`ccccccc\`:`,
+        '• Расписание в сводке идёт целыми днями.',
+        '• Задача про `/status` считается сводкой.',
       ].join('\n'),
     ])
   assert.ok(
@@ -152,7 +152,7 @@ test('a realm without a known version hears of the update the start follows', as
   await announce({ updatedFrom: MID })
   assert.match(
     received(OTHER_REALM_ID)[0] ?? '',
-    /^Обновление применено: `bbbbbbb` → `ccccccc`:\n1\. /u,
+    /^Обновление `bbbbbbb` → `ccccccc`:\n• /u,
   )
 })
 
@@ -185,7 +185,7 @@ test('a notice that does not get through is tried again and, lost, is covered by
   await announce()
   assert.match(
     received(OTHER_REALM_ID)[0] ?? '',
-    /^Обновление применено: `aaaaaaa` → `ccccccc`:/u,
+    /^Обновление `aaaaaaa` → `ccccccc`:/u,
   )
   assert.equal(store.kvGet(announcedKey('2')), NEW)
 })
@@ -203,9 +203,9 @@ test('without a changelog from the model the notice lists the subjects of the co
       assert.equal(
         received(PRIMARY_ID)[0],
         [
-          'Обновление применено: `aaaaaaa` → `ccccccc`:',
-          '1. feat(summary): list the schedule by whole days',
-          '2. fix(summary): treat a task about `/status` as a summary task',
+          'Обновление `aaaaaaa` → `ccccccc`:',
+          '• feat(summary): list the schedule by whole days',
+          '• fix(summary): treat a task about `/status` as a summary task',
         ].join('\n'),
       )
     }),
@@ -224,7 +224,7 @@ test('the header alone when nothing reaches the owner or the commits cannot be l
       store.kvSet(announcedKey('main'), OLD)
       await announce(overrides)
       assert.deepEqual(received(PRIMARY_ID), [
-        'Обновление применено: `aaaaaaa` → `ccccccc`.',
+        'Обновление `aaaaaaa` → `ccccccc`.',
       ])
       assert.equal(store.kvGet(announcedKey('main')), NEW)
     }),

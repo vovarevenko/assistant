@@ -254,7 +254,7 @@ async function changes(
   if (items.length === 0) return t('update.applied', versions)
   return [
     t('update.appliedChanges', versions),
-    ...items.map((item, index) => `${String(index + 1)}. ${item}`),
+    ...items.map(item => `• ${item}`),
     ...(more > 0 ? [t('update.moreChanges', { count: more })] : []),
   ].join('\n')
 }
