@@ -254,7 +254,7 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
   assert.ok(!edge.includes('на седьмой'))
 })
 
-test('a task the owner takes part in is marked with a person at a laptop, other runs with a robot', () => {
+test('a task the owner takes part in is marked with a finger at the owner, other runs with a robot', () => {
   const tasks = [
     task(
       'купить подарок',
@@ -267,7 +267,7 @@ test('a task the owner takes part in is marked with a person at a laptop, other 
     ),
   ]
   assert.deepEqual(days(summary({ tasks })), [
-    'Завтра:\n• 🤖 08:00 — проверка почты\n• 👨‍💻 09:00 — купить подарок\n• 🤖 10:00 — разбор',
+    'Завтра:\n• 🤖 08:00 — проверка почты\n• 🫵 09:00 — купить подарок\n• 🤖 10:00 — разбор',
   ])
 })
 
@@ -284,7 +284,7 @@ const SAMPLE_QUICK = [
   '',
   'Понедельник:',
   '• 🤖 10:00 — Медиа: Иванов №17–18, Петров',
-  '• 👨‍💻 11:00 — Медиа: обсудить инфраструктуру и шифрование',
+  '• 🫵 11:00 — Медиа: обсудить инфраструктуру и шифрование',
   '',
   'Вторник:',
   '• 🤖 10:00 — Медиа: Кинопоиск',
@@ -323,7 +323,7 @@ test('runs of a day merge only with the same time, icon and prefix before a colo
     [
       'Понедельник:',
       '• 🤖 10:00 — Медиа: Иванов, Петров',
-      '• 👨‍💻 10:00 — Медиа: обсудить',
+      '• 🫵 10:00 — Медиа: обсудить',
       '• 🤖 10:00 — Англ: урок',
       '• 🤖 10:00 — разбор',
       '• 🤖 10:00 — разбор',

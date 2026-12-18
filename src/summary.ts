@@ -25,7 +25,7 @@ export const SCHEDULE_SIZE = 10
 /** How many days ahead of today the schedule looks. */
 const SCHEDULE_DAYS = 6
 /** A task the owner takes part in, and a run the assistant or an executor does without them. */
-const REMINDER = '👨‍💻'
+const REMINDER = '🫵'
 const AUTORUN = '🤖'
 /** Weekly use within this many points of the elapsed share of the week counts as an even pace. */
 const EVEN_PACE_POINTS = 5
