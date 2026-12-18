@@ -9,14 +9,14 @@ import type {
   SendOptions,
   Transport,
 } from '../transport.ts'
+import { formatMarkdown, splitFormatted } from './markdown.ts'
 
 const log = logger('telegram')
 
 /** Emoji of the icon of an assistant thread, the first one Telegram offers to bots wins. */
 const ASSISTANT_ICONS = ['🤖', '🧠', '💡']
 
-/** A rich message holds 32,768 characters; a plain one 4,096. Both limits are approached with a margin. */
-const RICH_LIMIT = 30_000
+/** A plain message holds 4,096 characters; the limit is approached with a margin. */
 const PLAIN_LIMIT = 4_000
 
 /** Splits text at paragraph or line boundaries so that no part exceeds `limit`. */
@@ -37,77 +37,10 @@ export function splitText(text: string, limit: number): string[] {
 }
 
 /**
- * A line with a single em dash. Telegram drops the blank line between a list and the next block,
- * so the heading of that block sticks to the last item; this line separates them instead.
+ * Links in an answer are references, not news: a preview of the first one would push the text
+ * aside, and a summary links to threads of the chat itself.
  */
-export const BLOCK_GAP = '\u2014'
-
-/**
- * Two trailing spaces: a hard line break. Telegram parses Markdown like GitHub does, where a
- * single newline inside a paragraph is soft and shows as a space; at the end of a block the
- * spaces are dropped, so they are safe wherever the block ends.
- */
-export const HARD_BREAK = '  '
-
-const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/
-const FENCE = /^\s*(?:```|~~~)/
-const TABLE_ROW = /^\s*\|/
-/** A line that already ends with a hard break, a backslash one included. */
-const BROKEN = /(?: {2}|\\)$/
-
-const blank = (line: string | undefined): boolean =>
-  line === undefined || line.trim() === ''
-
-/**
- * Prepares Markdown for Telegram so that it shows the lines the text has.
- *
- * - Every newline inside a block becomes a hard line break, so a line never joins the previous one.
- * - After the blank line that ends a list and precedes a block that is not part of it (a heading,
- *   a paragraph, a line of another kind) goes a `BLOCK_GAP` line. The blank line stays, so the
- *   list ends there: the gap and the heading are not taken for a lazy continuation of the last
- *   item, and the next list is numbered from its own start.
- *
- * Code blocks and table rows are left as they are.
- */
-export function richMarkdown(markdown: string): string {
-  const lines = markdown.split('\n')
-  const out: string[] = []
-  let fenced = false
-  let inList = false
-  for (const [index, line] of lines.entries()) {
-    const next = lines[index + 1]
-    if (FENCE.test(line)) {
-      fenced = !fenced
-      inList = false
-      out.push(line)
-      continue
-    }
-    if (fenced) {
-      out.push(line)
-      continue
-    }
-    if (blank(line)) {
-      out.push(line)
-      const ends =
-        inList &&
-        next !== undefined &&
-        !blank(next) &&
-        !LIST_ITEM.test(next) &&
-        !/^\s/.test(next)
-      if (ends) out.push(BLOCK_GAP + HARD_BREAK)
-      continue
-    }
-    if (LIST_ITEM.test(line)) inList = true
-    else if (!/^\s/.test(line)) inList = false
-    const continues =
-      !blank(next) &&
-      !FENCE.test(next ?? '') &&
-      !TABLE_ROW.test(line) &&
-      !BROKEN.test(line)
-    out.push(continues ? line + HARD_BREAK : line)
-  }
-  return out.join('\n')
-}
+const NO_PREVIEW = { link_preview_options: { is_disabled: true } }
 
 function keyboard(buttons: Button[][] | undefined) {
   if (!buttons) return undefined
@@ -122,7 +55,10 @@ function thread(target: ChatTarget): { message_thread_id?: number } {
   return target.threadId ? { message_thread_id: target.threadId } : {}
 }
 
-/** The Telegram implementation of the chat transport: rich Markdown messages, drafts and topics. */
+/**
+ * The Telegram implementation of the chat transport: messages formatted from Markdown by the
+ * gateway, drafts and topics.
+ */
 export class TelegramTransport implements Transport {
   private readonly bot: Bot
   private icon: Promise<string | undefined> | undefined
@@ -251,10 +187,11 @@ export class TelegramTransport implements Transport {
   ): Promise<number[]> {
     if (options.plain) return this.sendPlain(target, markdown, options)
     const ids: number[] = []
-    const parts = splitText(markdown, RICH_LIMIT)
+    const parts = splitFormatted(formatMarkdown(markdown), PLAIN_LIMIT)
     for (const [index, part] of parts.entries()) {
       const other = {
         ...thread(target),
+        ...NO_PREVIEW,
         disable_notification: options.silent,
         // Buttons belong to the last part: that is where the reader ends up.
         reply_markup:
@@ -262,24 +199,22 @@ export class TelegramTransport implements Transport {
       }
       try {
         // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
-        const message = await this.bot.api.sendRichMessage(
+        const message = await this.bot.api.sendMessage(
           target.chatId,
-          { markdown: richMarkdown(part) },
-          other,
+          part.text,
+          { ...other, entities: part.entities },
         )
         ids.push(message.message_id)
       } catch (error) {
-        // Markdown that Telegram cannot parse is still worth delivering as plain text.
-        log.warn('rich message rejected, sending plain text', { error })
-        for (const plain of splitText(part, PLAIN_LIMIT)) {
-          // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
-          const message = await this.bot.api.sendMessage(
-            target.chatId,
-            plain,
-            other,
-          )
-          ids.push(message.message_id)
-        }
+        // Entities Telegram refuses (a link it finds wrong) must not cost the text itself.
+        log.warn('formatted message rejected, sending plain text', { error })
+        // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
+        const message = await this.bot.api.sendMessage(
+          target.chatId,
+          part.text,
+          other,
+        )
+        ids.push(message.message_id)
       }
     }
     return ids
@@ -312,12 +247,12 @@ export class TelegramTransport implements Transport {
     markdown: string,
     buttons?: Button[][],
   ): Promise<void> {
-    await this.bot.api.editMessageText(
-      chatId,
-      messageId,
-      { markdown: richMarkdown(markdown) },
-      { reply_markup: keyboard(buttons) },
-    )
+    const { text, entities } = formatMarkdown(markdown)
+    await this.bot.api.editMessageText(chatId, messageId, text, {
+      ...NO_PREVIEW,
+      entities,
+      reply_markup: keyboard(buttons),
+    })
   }
 
   async typing(target: ChatTarget): Promise<void> {
@@ -331,19 +266,19 @@ export class TelegramTransport implements Transport {
   ): Promise<void> {
     const other = { ...thread(target), can_stop: true }
     if (!markdown) return
+    const [part] = splitFormatted(formatMarkdown(markdown), PLAIN_LIMIT)
+    if (!part) return
     try {
-      await this.bot.api.sendRichMessageDraft(
-        target.chatId,
-        draftId,
-        { markdown: richMarkdown(markdown) },
-        other,
-      )
+      await this.bot.api.sendMessageDraft(target.chatId, draftId, part.text, {
+        ...other,
+        entities: part.entities,
+      })
     } catch {
-      // Half-written Markdown (an unclosed code fence) may not parse yet.
+      // A half-written answer may hold entities Telegram refuses; the bare text still shows.
       await this.bot.api.sendMessageDraft(
         target.chatId,
         draftId,
-        markdown.slice(0, PLAIN_LIMIT),
+        part.text,
         other,
       )
     }

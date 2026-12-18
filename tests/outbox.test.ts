@@ -24,7 +24,7 @@ import {
 } from '../src/outbox.ts'
 import { SessionError } from '../src/sessions/service.ts'
 import type { SessionRow } from '../src/store.ts'
-import { richMarkdown, TelegramTransport } from '../src/telegram/transport.ts'
+import { TelegramTransport } from '../src/telegram/transport.ts'
 import type { ChatTarget } from '../src/transport.ts'
 import { FakeTransport, testConfig } from './helpers.ts'
 
@@ -183,9 +183,6 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
         calls.push({ chatId, text, other })
         return Promise.resolve({ message_id: calls.length })
       },
-      sendRichMessage: () => {
-        throw new Error('plain text must not be parsed as Markdown')
-      },
     },
   } as unknown as Bot
   const ids = await new TelegramTransport(bot).send(
@@ -205,101 +202,4 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
       },
     },
   ])
-})
-
-const GAP = '\u2014'
-/** Two trailing spaces: the hard line break of Markdown. */
-const BR = '  '
-
-const richBot = (sent: unknown[]) =>
-  ({
-    api: {
-      sendRichMessage: (_chatId: number, rich: unknown) => {
-        sent.push(rich)
-        return Promise.resolve({ message_id: sent.length })
-      },
-    },
-  }) as unknown as Bot
-
-test('the summary keeps its lines: the date over the limit, a gap line and a heading after a list', async () => {
-  // A single newline in Markdown is soft, and a line right after an item is a lazy continuation of
-  // it: Telegram showed the date and the limit on one line and put the gap, the next heading and
-  // the next list into the last item, numbering all the lists of the summary through.
-  const markdown = [
-    '18 декабря, пятница',
-    '🟢 осталось 91% лимита на 5 дней',
-    '',
-    'Сегодня:',
-    '1. 🤖 08:30 — Английский',
-    '2. 👤 10:00 — Созвон',
-    '',
-    'Воскресенье:',
-    '1. 🤖 10:00 — Разбор недели',
-    '',
-    'Почта:',
-    '- Пункт',
-    '',
-    '## Заголовок',
-    '',
-    'Абзац,',
-    'и вторая строка.',
-  ].join('\n')
-  const sent: unknown[] = []
-  await new TelegramTransport(richBot(sent)).send(TARGET, markdown)
-  assert.deepEqual(sent, [
-    {
-      markdown: [
-        `18 декабря, пятница${BR}`,
-        '🟢 осталось 91% лимита на 5 дней',
-        '',
-        `Сегодня:${BR}`,
-        `1. 🤖 08:30 — Английский${BR}`,
-        '2. 👤 10:00 — Созвон',
-        // The blank line stays and ends the list; the gap starts a block of its own.
-        '',
-        `${GAP}${BR}`,
-        `Воскресенье:${BR}`,
-        '1. 🤖 10:00 — Разбор недели',
-        '',
-        `${GAP}${BR}`,
-        `Почта:${BR}`,
-        '- Пункт',
-        '',
-        `${GAP}${BR}`,
-        '## Заголовок',
-        '',
-        `Абзац,${BR}`,
-        'и вторая строка.',
-      ].join('\n'),
-    },
-  ])
-})
-
-const same = (text: string) => {
-  assert.equal(richMarkdown(text), text)
-}
-
-test('a gap line goes only after the blank line that ends a list', () => {
-  // A loose list, a continuation of an item and a list at the end get no gap.
-  same('1. а\n\n2. б')
-  same(`- а\n\n  продолжение${BR}\n- б`)
-  same('- а\n')
-  // Repeated blank lines: the gap goes right before the next block.
-  assert.equal(richMarkdown('- а\n\n\nТекст'), `- а\n\n\n${GAP}${BR}\nТекст`)
-  // A blank line inside a code block, even one that follows list-like text, is code.
-  same('```\n- а\n\nТекст\n```')
-  same('- а\n```\nкод\n```\n\nТекст')
-  // Text after a paragraph is no list.
-  same('Абзац.\n\nЕщё абзац.')
-})
-
-test('every newline outside code and tables becomes a hard line break', () => {
-  assert.equal(richMarkdown('а\nб\nв'), `а${BR}\nб${BR}\nв`)
-  assert.equal(richMarkdown('> а\n> б'), `> а${BR}\n> б`)
-  // A line that already ends with a hard break keeps it as it is.
-  same(`а${BR}\nб`)
-  same('а\\\nб')
-  // Code keeps its text, and table rows are no paragraph.
-  same('```\nа\nб\n```')
-  same('| а | б |\n|---|---|\n| 1 | 2 |')
 })
