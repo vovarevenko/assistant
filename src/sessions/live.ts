@@ -152,6 +152,20 @@ export function splitsAnswer(toolName: string | undefined): boolean {
   return !CLOSING_TOOLS.has(toolName ?? '')
 }
 
+/**
+ * Joins the text before a closing tool and the text after it. After a closing tool with no
+ * closing line the SDK asks the agent to continue and it repeats the answer: a repeat adds nothing.
+ */
+export function joinAnswer(prev: string, next: string): string {
+  const p = prev.trim()
+  const n = next.trim()
+  if (!p) return next
+  if (n === p) return prev
+  if (n.includes(p)) return next
+  if (p.includes(n)) return prev
+  return `${prev}\n\n${next}`
+}
+
 /** The answer of a turn: the text after its last tool call, the closing tools aside. */
 export class TurnAnswer {
   private text = ''
@@ -161,8 +175,7 @@ export class TurnAnswer {
     if (block.type === 'tool_use') {
       if (splitsAnswer(block.name)) this.split = true
     } else if (block.type === 'text' && block.text) {
-      this.text =
-        this.split || !this.text ? block.text : `${this.text}\n\n${block.text}`
+      this.text = this.split ? block.text : joinAnswer(this.text, block.text)
       this.split = false
     }
   }
@@ -192,6 +205,8 @@ export class LiveSession {
   private historyNotice = false
   private turnStartedAt = 0
   private blockText = ''
+  /** The draft text before the current text block, when a closing tool lay between them. */
+  private draftPrev = ''
   /** A tool call that ends the text shown in the draft: the next text starts it anew. */
   private draftSplit = false
   private answer = new TurnAnswer()
@@ -291,6 +306,7 @@ export class LiveSession {
     this.interrupted = false
     this.turnStartedAt = Date.now()
     this.blockText = ''
+    this.draftPrev = ''
     this.draftSplit = false
     this.answer = new TurnAnswer()
     this.lastUuid = null
@@ -399,8 +415,10 @@ export class LiveSession {
     if (event.type === 'content_block_start') {
       if (event.content_block?.type === 'text') {
         // The draft shows what the answer will be: text before a closing tool stays in it.
-        if (this.draftSplit) this.blockText = ''
-        else if (this.blockText) this.blockText += '\n\n'
+        this.draftPrev = this.draftSplit
+          ? ''
+          : joinAnswer(this.draftPrev, this.blockText)
+        this.blockText = ''
         this.draftSplit = false
       } else if (event.content_block?.type === 'tool_use') {
         // The draft shows no tool: the typing indicator covers the work.
@@ -411,7 +429,7 @@ export class LiveSession {
       event.delta?.type === 'text_delta'
     ) {
       this.blockText += event.delta.text ?? ''
-      this.draft.setText(this.blockText)
+      this.draft.setText(joinAnswer(this.draftPrev, this.blockText))
     }
   }
 
