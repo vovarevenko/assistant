@@ -242,6 +242,14 @@ export interface PendingInput {
 const CONTINUE_CUT_TURN =
   'A restart of the gateway cut your previous turn short, and the gateway has started again. Continue from where you stopped. First check what is already done (files, git, the state of the tools), and do not repeat a step with effects outside that already went through. If the work was finished, give the answer you would have given.'
 
+/**
+ * Comes before the words the owner wrote to a session while the gateway was restarting, when the
+ * gateway also asks that session to go on or tells it how a deploy ended: one input carries both,
+ * so that the session does not ask again what the owner has already answered.
+ */
+const OWNER_WROTE_MEANWHILE =
+  'While the gateway was restarting, the owner wrote to you in this conversation. Their words below are newer than anything above: answer them as well, and do not ask the owner again what they already answer.'
+
 /** Tells the session that asked for a deploy how it ended. */
 const deployOutcome = (outcome: string) =>
   `A deploy started in this conversation restarted the gateway, which may have cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`
@@ -1848,7 +1856,9 @@ export class Sessions {
    * What a gateway that has just started hands to its sessions, in order: a request to take up
    * each turn a restart cut short, the outcome of a deploy that restarted it, and the inputs the
    * stopping gateway kept for it. A turn is taken up once, and only one a restart cut: a turn the
-   * owner stopped or one that failed is left as it is. Marks what it hands out as handed out.
+   * owner stopped or one that failed is left as it is. What the owner wrote meanwhile to a session
+   * that hears of the restart goes in the same input, after the gateway's words. Marks what it
+   * hands out as handed out.
    *
    * `deploy` is the outcome of an update when the start follows one. Only the main realm
    * administers the instance, so only a deploy of its own hears of it. `deployReported` is false
@@ -1912,7 +1922,33 @@ export class Sessions {
     }
     const deferred = this.store.kvGet<PendingInput[]>(DEFERRED_KEY) ?? []
     this.store.kvDelete(DEFERRED_KEY)
-    work.push(...deferred)
+    // The owner's words kept for a session the gateway also writes to join that input: sent on
+    // their own, they would reach the session after it had gone on without them.
+    const events = new Map(work.map(entry => [entry.sessionId, entry]))
+    const joined = new Map<string, string[]>()
+    for (const entry of deferred) {
+      const { input } = entry
+      if (
+        input.origin === 'owner' &&
+        !input.continued &&
+        events.has(entry.sessionId)
+      )
+        joined.set(entry.sessionId, [
+          ...(joined.get(entry.sessionId) ?? []),
+          input.text,
+        ])
+      else work.push(entry)
+    }
+    for (const [sessionId, texts] of joined) {
+      const event = events.get(sessionId)
+      if (event)
+        event.input = {
+          ...event.input,
+          text: [event.input.text, OWNER_WROTE_MEANWHILE, ...texts].join(
+            '\n\n',
+          ),
+        }
+    }
     // The run of a task goes on in its session: the tracker must not start it anew.
     for (const { sessionId, input } of work) {
       const session = this.store.getSession(sessionId)

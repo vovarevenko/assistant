@@ -317,6 +317,69 @@ test('a deploy whose session finished its turn hears the outcome on its own', as
   )
 })
 
+test('what the owner wrote during the restart joins the request to go on, after it', async () => {
+  const { store, home, sessions, restarted } = await setup()
+  const get = getter(store)
+  const asking = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    claudeSessionId: 'c-1',
+  })
+  const deployer = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 8,
+    claudeSessionId: 'c-2',
+  })
+  const other = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 9,
+  })
+  // The session asked the owner something; its process still runs a turn as the stop begins.
+  store.updateSession(asking.id, {
+    turn_status: 'question',
+    turn_note: 'did the icon appear?',
+    last_activity_at: Date.now() - 60_000,
+  })
+  sessions.noteDeployStarted(deployer.id)
+  sessions.beginStop()
+  sessions.noteDeployFinished(deployer.id)
+  sessions.dispatch(get(asking.id), { text: 'It did', origin: 'owner' })
+  sessions.dispatch(get(asking.id), { text: 'thanks', origin: 'owner' })
+  sessions.dispatch(get(deployer.id), { text: 'and now?', origin: 'owner' })
+  sessions.dispatch(get(other.id), { text: 'hello', origin: 'owner' })
+  assert.ok(
+    get(asking.id).last_request_at > get(asking.id).last_activity_at,
+    'the answer is noted at once, though no turn takes it before the start',
+  )
+  sessions.shutdown()
+  sessions.recordTurn(get(asking.id), outcome())
+
+  const next = restarted()
+  const { work } = next.takeRestartWork('the update was applied')
+  assert.deepEqual(
+    work.map(entry => entry.sessionId),
+    [asking.id, deployer.id, other.id],
+    'the words of the owner reach no session on their own after those of the gateway',
+  )
+  const [goOn, deploy, hello] = work
+  assert.match(
+    goOn?.input.text ?? '',
+    /cut your previous turn short[\s\S]*the owner wrote to you[\s\S]*It did\n\nthanks$/,
+  )
+  assert.equal(goOn?.input.continued, true)
+  assert.match(
+    deploy?.input.text ?? '',
+    /Outcome: the update was applied[\s\S]*the owner wrote to you[\s\S]*and now\?$/,
+  )
+  assert.deepEqual(hello?.input, { text: 'hello', origin: 'owner' })
+})
+
 test('a deploy that ends while the gateway runs on is forgotten', async () => {
   const { store, home, sessions } = await setup()
   const asked = store.createSession({
