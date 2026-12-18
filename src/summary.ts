@@ -22,6 +22,11 @@ const WEEK_HOURS = 7 * 24
 export const SCHEDULE_SIZE = 5
 /** Weekly use within this many points of the elapsed share of the week counts as an even pace. */
 const EVEN_PACE_POINTS = 5
+/**
+ * A question older than this is not news: the cleanup of sessions deals with it, and the summary
+ * lists only what the owner can still answer.
+ */
+export const QUESTION_TTL_HOURS = 12
 const CLOSED_STATES = new Set(['completed', 'canceled'])
 /** A task that makes the summary itself names its skill this way; the summary does not list it. */
 const SUMMARY_TASK = '`status`'
@@ -39,6 +44,8 @@ export interface QuickSummaryInput {
   policy: LimitsPolicy
   /** The session that asks: its own question and task are not news to it. */
   self?: SessionRow
+  /** Link to the Telegram thread of a session, when the transport can build one. */
+  threadLink?: (threadId: number) => string | undefined
 }
 
 const numbered = (items: string[]) =>
@@ -59,18 +66,39 @@ function dateLine(now: number, timezone: string, language: string): string {
   return `${day}, ${weekday}`
 }
 
-/** Sessions whose last turn asked the owner something, with the question. */
+/**
+ * Whether the owner is the one to answer the session: an executor of the assistant or of a tracker
+ * task reports to the assistant, which brings the question to the owner itself.
+ */
+const answeredByOwner = (session: SessionRow) =>
+  session.kind === 'assistant' ||
+  (session.parent_id === null && session.task_id === null)
+
+/**
+ * Sessions whose last turn asked the owner something and are still waiting for it: the thread
+ * (a link when there is one, else its title) and the question.
+ */
 function questions(input: QuickSummaryInput): string[] {
+  const freshSince = input.now - QUESTION_TTL_HOURS * HOUR
   return input.sessions
     .filter(
       session =>
-        session.turn_status === 'question' && session.id !== input.self?.id,
+        session.turn_status === 'question' &&
+        session.id !== input.self?.id &&
+        answeredByOwner(session) &&
+        session.last_activity_at >= freshSince,
     )
-    .map(session =>
-      session.turn_note
-        ? `${session.title}: ${session.turn_note}`
-        : session.title,
-    )
+    .map(session => {
+      const title = session.title || t('session.untitled')
+      const link =
+        session.thread_id === null
+          ? undefined
+          : input.threadLink?.(session.thread_id)
+      const thread = link
+        ? `[${title}](${link})`
+        : t('summary.thread', { title })
+      return session.turn_note ? `${thread}: ${session.turn_note}` : thread
+    })
 }
 
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)

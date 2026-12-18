@@ -2107,6 +2107,7 @@ export class Sessions {
       limits: this.limits.current(),
       policy: config.limits,
       self: 'self' in where ? where.self : undefined,
+      threadLink: threadId => this.transport.threadLink(threadId),
     })
   }
 

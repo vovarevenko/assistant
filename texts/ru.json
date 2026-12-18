@@ -68,6 +68,7 @@
   "sessions.headless": "Фоновых сессий без темы: {count}.",
 
   "summary.needs": "Нужно от тебя:",
+  "summary.thread": "«{title}»",
   "summary.schedule": "По расписанию:",
   "summary.limitDays": "осталось {percent}% лимита на {days} {unit}",
   "summary.limitUntil": "осталось {percent}% лимита до {time}",

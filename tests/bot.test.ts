@@ -321,7 +321,10 @@ test('/status answers what the gateway knows and starts the assistant on the res
   assert.ok(STATUS_REQUEST.includes('`status` skill'), 'it names the skill')
   const quick = transport.sent.at(-1)?.markdown ?? ''
   assert.ok(quick.includes(t('summary.needs')))
-  assert.ok(quick.includes('blog · footer: which footer?'))
+  assert.ok(
+    quick.includes('[blog · footer](https://t.me/test_bot/10): which footer?'),
+    'the question comes as a link to the thread',
+  )
 
   // A project thread has no assistant to look at mail: the quick part comes with a pointer.
   await bot.handleUpdate(command('/status', 9))

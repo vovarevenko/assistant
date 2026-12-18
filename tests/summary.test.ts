@@ -68,9 +68,31 @@ function summary(input: Partial<QuickSummaryInput> = {}): string {
   })
 }
 
-function sessionAsking(store: Store, title: string, note: string): SessionRow {
-  const session = store.createSession({ kind: 'assistant', cwd: '/h', title })
-  store.updateSession(session.id, { turn_status: 'question', turn_note: note })
+function sessionAsking(
+  store: Store,
+  title: string,
+  note: string,
+  overrides: {
+    kind?: 'assistant' | 'executor'
+    parentId?: string
+    taskId?: string
+    threadId?: number
+    hoursAgo?: number
+  } = {},
+): SessionRow {
+  const session = store.createSession({
+    kind: overrides.kind ?? 'assistant',
+    cwd: '/h',
+    title,
+    parentId: overrides.parentId ?? null,
+    taskId: overrides.taskId ?? null,
+    threadId: overrides.threadId ?? null,
+  })
+  store.updateSession(session.id, {
+    turn_status: 'question',
+    turn_note: note,
+    last_activity_at: NOW - (overrides.hoursAgo ?? 1) * HOUR,
+  })
   const row = store.getSession(session.id)
   assert.ok(row)
   return row
@@ -87,8 +109,58 @@ test('questions of sessions are listed, except the one of the session that asks'
   const text = summary({ sessions: [drafts, self], self })
   assert.equal(
     text,
-    '18 декабря, пятница\n\nНужно от тебя:\n1. Черновики: выложить сейчас?',
+    '18 декабря, пятница\n\nНужно от тебя:\n1. «Черновики»: выложить сейчас?',
   )
+})
+
+const link = (id: number) => `https://t.me/bot/${String(id)}`
+const needs = (text: string) => text.split('\n\n')[1]
+
+test('a question is a link to the thread of its session when the transport builds one', () => {
+  const store = new Store(':memory:')
+  const drafts = sessionAsking(store, 'Черновики', 'выложить сейчас?', {
+    threadId: 7,
+  })
+  const bare = sessionAsking(store, 'Без темы', 'как быть?')
+  assert.equal(
+    needs(summary({ sessions: [drafts, bare], threadLink: link })),
+    'Нужно от тебя:\n1. [Черновики](https://t.me/bot/7): выложить сейчас?\n2. «Без темы»: как быть?',
+  )
+  assert.equal(
+    needs(summary({ sessions: [drafts], threadLink: () => undefined })),
+    'Нужно от тебя:\n1. «Черновики»: выложить сейчас?',
+    'no link, the title in guillemets',
+  )
+})
+
+test('questions of executors that report to someone are not listed', () => {
+  const store = new Store(':memory:')
+  const parent = sessionAsking(store, 'Родитель', 'не в счёт', {
+    hoursAgo: 99,
+  })
+  const asking = (title: string, extra: object) =>
+    sessionAsking(store, title, 'вопрос', { kind: 'executor', ...extra })
+  const sessions = [
+    asking('запущен ассистентом', { parentId: parent.id }),
+    asking('задача трекера', { taskId: 'task-1' }),
+    asking('тема проекта', {}),
+    sessionAsking(store, 'ассистент', 'вопрос'),
+  ]
+  assert.equal(
+    needs(summary({ sessions })),
+    'Нужно от тебя:\n1. «тема проекта»: вопрос\n2. «ассистент»: вопрос',
+  )
+})
+
+test('a question older than twelve hours is not listed', () => {
+  const store = new Store(':memory:')
+  const fresh = sessionAsking(store, 'свежий', 'да?', { hoursAgo: 11 })
+  const stale = sessionAsking(store, 'старый', 'нет?', { hoursAgo: 13 })
+  assert.equal(
+    needs(summary({ sessions: [fresh, stale] })),
+    'Нужно от тебя:\n1. «свежий»: да?',
+  )
+  assert.equal(summary({ sessions: [stale] }), '18 декабря, пятница')
 })
 
 test('the schedule lists the five nearest scheduled runs, without the summary itself', () => {
