@@ -474,10 +474,10 @@ test('a stop waits only for turns at work, not for a confirmation or the deploy 
       title,
       claudeSessionId: `c-${String(threadId)}`,
     })
-  const working = make(1, 'Почта')
+  const working = make(1, 'Почта · «входящие…»')
   const asking = make(2, 'Письмо')
   const deploying = make(3, 'Выкладка')
-  const command = make(4, 'Тема проекта')
+  const command = make(4, 'Тема проекта…')
   const idle = make(5, 'Разговор')
   const { live } = internals(sessions)
   for (const row of [working, asking, deploying, command])
@@ -499,8 +499,12 @@ test('a stop waits only for turns at work, not for a confirmation or the deploy 
   sessions.dispatch(get(idle.id), { text: 'hello', origin: 'owner' })
   const notice = transport.sent.at(-1)?.markdown ?? ''
   assert.match(notice, /жду, пока закончат: /)
-  assert.ok(notice.includes('[Почта](https://t.me/test_bot/1)'), notice)
-  assert.ok(notice.includes('[Тема проекта](https://t.me/test_bot/4)'), notice)
+  assert.ok(
+    notice.includes('[Почта · «входящие…»](https://t.me/test_bot/1)'),
+    notice,
+  )
+  assert.ok(notice.includes('[Тема проекта…](https://t.me/test_bot/4)'), notice)
+  assert.ok(!notice.startsWith('_') && !notice.endsWith('_'), notice)
   assert.ok(!notice.includes('Письмо') && !notice.includes('Выкладка'), notice)
   assert.match(notice, /не дольше 10 мин/)
 

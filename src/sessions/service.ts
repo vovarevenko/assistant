@@ -1827,7 +1827,10 @@ export class Sessions {
     )
       return
     this.toldDeferred.add(session.id)
-    void this.send(target, `_${this.deferredNotice(session)}_`, {
+    const notice = this.deferredNotice(session)
+    // Telegram's Markdown parser leaves the underscores as text when links sit inside the
+    // italics, so a notice with thread links goes as it is.
+    void this.send(target, notice.includes('](') ? notice : `_${notice}_`, {
       silent: true,
     })
   }
