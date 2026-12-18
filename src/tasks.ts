@@ -37,7 +37,7 @@ export interface TaskDraft {
   model?: string
   effort?: string
   ultracode?: boolean
-  /** The owner takes part (does it, or discusses or decides it), whoever runs it; the summary marks it 👤. */
+  /** The owner takes part (does it, or discusses or decides it), whoever runs it; the summary marks it 👨‍💻. */
   reminder?: boolean
   report?: ReportMode
 }

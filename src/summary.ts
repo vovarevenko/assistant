@@ -24,8 +24,8 @@ const WEEK_HOURS = 7 * 24
 export const SCHEDULE_SIZE = 10
 /** How many days ahead of today the schedule looks. */
 const SCHEDULE_DAYS = 6
-/** A task that reminds the owner of something to do, and a run the assistant or an executor does. */
-const REMINDER = '👤'
+/** A task the owner takes part in, and a run the assistant or an executor does without them. */
+const REMINDER = '👨‍💻'
 const AUTORUN = '🤖'
 /** Weekly use within this many points of the elapsed share of the week counts as an even pace. */
 const EVEN_PACE_POINTS = 5
@@ -90,6 +90,9 @@ const minutesBetween = (from: number, to: number) =>
 
 const numbered = (items: string[]) =>
   items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
+
+/** Items of a schedule day: a bullet each, not a numbered list, so that times lead the eye. */
+const bulleted = (items: string[]) => items.map(item => `• ${item}`).join('\n')
 
 const capitalize = (text: string) =>
   text.charAt(0).toLocaleUpperCase() + text.slice(1)
@@ -228,6 +231,39 @@ export function restartLine(
 
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
 
+interface Run {
+  at: number
+  title: string
+  reminder: boolean | undefined
+}
+
+/** A title as the project or series before its first colon and the rest after it. */
+const PREFIXED = /^([^:]+):\s+(.+)$/
+
+/**
+ * The lines of one day. Runs at the same time, with the same icon and the same prefix before a
+ * colon make one line: "🤖 10:00 — Media: Smith, Jones".
+ */
+function merged(runs: Run[], timezone: string): string[] {
+  const lines: { start: string; prefix?: string; rests: string[] }[] = []
+  for (const { at, title, reminder } of runs) {
+    const w = wallClock(at, timezone)
+    const start = `${reminder ? REMINDER : AUTORUN} ${pad(w.hour)}:${pad(w.minute)} — `
+    const [, prefix, rest] = PREFIXED.exec(title) ?? []
+    const same =
+      prefix && rest
+        ? lines.find(line => line.start === start && line.prefix === prefix)
+        : undefined
+    if (same && rest) same.rests.push(rest)
+    else if (prefix && rest) lines.push({ start, prefix, rests: [rest] })
+    else lines.push({ start, rests: [title] })
+  }
+  return lines.map(
+    ({ start, prefix, rests }) =>
+      `${start}${prefix ? `${prefix}: ` : ''}${rests.join(', ')}`,
+  )
+}
+
 /** Scheduled runs in the next days: those of today and tomorrow, then more up to `SCHEDULE_SIZE`. */
 function schedule(input: QuickSummaryInput): string[] {
   const { now, timezone, language } = input
@@ -275,17 +311,12 @@ function schedule(input: QuickSummaryInput): string[] {
         : ahead === 1
           ? t('summary.tomorrow')
           : `${capitalize(first ? weekday.format(first.at) : '')}:`
-    const lines = items.map(({ at, title: name, reminder }) => {
-      const w = wallClock(at, timezone)
-      const who = reminder ? REMINDER : AUTORUN
-      return `${who} ${pad(w.hour)}:${pad(w.minute)} — ${name}`
-    })
-    return `${title}\n${numbered(lines)}`
+    return `${title}\n${bulleted(merged(items, timezone))}`
   })
 }
 
 /**
- * The weekly limit in one line: a circle by the pace of the week, what is left and for how long,
+ * The weekly limit in one line: what is left and for how long, a circle by the pace of the week,
  * and whether the gateway starts the open idle tasks. Empty without a fresh weekly reading.
  */
 export function limitLine(input: QuickSummaryInput): string {
@@ -302,17 +333,17 @@ export function limitLine(input: QuickSummaryInput): string {
         ? '🟡'
         : '🔴'
   const percent = Math.max(0, 100 - Math.round(used))
-  let line: string
+  let amount: string
   if (hoursLeft <= 24) {
     const w = wallClock(week.resetsAt, timezone)
-    line = t('summary.limitUntil', {
+    amount = t('summary.limitUntil', {
       percent,
       time: `${pad(w.hour)}:${pad(w.minute)}`,
     })
   } else {
     const days = Math.floor(hoursLeft / 24)
     const form = new Intl.PluralRules(language).select(days)
-    line = t('summary.limitDays', {
+    amount = t('summary.limitDays', {
       percent,
       days,
       unit: t(
@@ -327,12 +358,13 @@ export function limitLine(input: QuickSummaryInput): string {
   const idle = input.tasks.filter(
     task => isOpen(task) && parseTask(task.description).meta.run === 'idle',
   ).length
+  let line = `${amount} ${circle}`
   if (idle > 0) {
     line += shouldDrainIdle(input.limits, input.policy, now)
       ? t('summary.idleRun', { count: idle })
       : t('summary.idleWait', { count: idle })
   }
-  return `${circle} ${line}`
+  return line
 }
 
 /** The date and the blocks the gateway knows, in the order and form of the summary. */

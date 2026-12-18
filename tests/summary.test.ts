@@ -205,10 +205,10 @@ test('the schedule is split by days: today and tomorrow whole, then up to ten ru
     task('несрочная', 'run: idle'),
   ]
   assert.deepEqual(days(summary({ tasks })), [
-    'Сегодня:\n1. 🤖 19:00 — вечером\n2. 🤖 23:30 — позже',
-    'Завтра:\n1. 🤖 08:30 — урок английского',
-    'Воскресенье:\n1. 🤖 10:00 — второй',
-    'Вторник:\n1. 🤖 09:00 — шестой',
+    'Сегодня:\n• 🤖 19:00 — вечером\n• 🤖 23:30 — позже',
+    'Завтра:\n• 🤖 08:30 — урок английского',
+    'Воскресенье:\n• 🤖 10:00 — второй',
+    'Вторник:\n• 🤖 09:00 — шестой',
   ])
 })
 
@@ -220,9 +220,9 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
     scheduled(`сегодня ${String(i)}`, `2026-12-18 1${String(i)}:00`),
   )
   const text = summary({ tasks: [...later, ...today] })
-  assert.equal(text.match(/\d+\. /g)?.length, 10)
-  assert.ok(text.includes('Понедельник:\n1. 🤖 10:00 — позже 0'))
-  assert.ok(text.includes('7. 🤖 16:00 — позже 6'))
+  assert.equal(text.match(/• /g)?.length, 10)
+  assert.ok(text.includes('Понедельник:\n• 🤖 10:00 — позже 0'))
+  assert.ok(text.includes('• 🤖 16:00 — позже 6'))
   assert.ok(!text.includes('позже 7'))
   const crowded = Array.from({ length: 12 }, (_, i) =>
     scheduled(
@@ -238,7 +238,7 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
       ),
     ],
   })
-  assert.equal(all.match(/\d+\. /g)?.length, 12)
+  assert.equal(all.match(/• /g)?.length, 12)
   assert.ok(!all.includes('далеко'))
   const edge = summary({
     tasks: [
@@ -246,11 +246,11 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
       scheduled('на седьмой', '2026-12-25 10:00'),
     ],
   })
-  assert.ok(edge.includes('Четверг:\n1. 🤖 10:00 — на шестой день'))
+  assert.ok(edge.includes('Четверг:\n• 🤖 10:00 — на шестой день'))
   assert.ok(!edge.includes('на седьмой'))
 })
 
-test('a reminder to the owner is marked with a person, other runs with a robot', () => {
+test('a task the owner takes part in is marked with a person at a laptop, other runs with a robot', () => {
   const tasks = [
     task(
       'купить подарок',
@@ -263,7 +263,69 @@ test('a reminder to the owner is marked with a person, other runs with a robot',
     ),
   ]
   assert.deepEqual(days(summary({ tasks })), [
-    'Завтра:\n1. 🤖 08:00 — проверка почты\n2. 👤 09:00 — купить подарок\n3. 🤖 10:00 — разбор',
+    'Завтра:\n• 🤖 08:00 — проверка почты\n• 👨‍💻 09:00 — купить подарок\n• 🤖 10:00 — разбор',
+  ])
+})
+
+/** The quick part of the owner's sample of the summary, word for word. */
+const SAMPLE_QUICK = [
+  '18 декабря, пятница',
+  '91% лимита на 5 дней 🟢',
+  '',
+  'Завтра:',
+  '• 🤖 08:30 — урок английского',
+  '',
+  'Воскресенье:',
+  '• 🤖 10:00 — Медиа: Сорокин',
+  '',
+  'Понедельник:',
+  '• 🤖 10:00 — Медиа: Иванов №17–18, Петров',
+  '• 👨‍💻 11:00 — Медиа: обсудить инфраструктуру и шифрование',
+  '',
+  'Вторник:',
+  '• 🤖 10:00 — Медиа: Кинопоиск',
+].join('\n')
+
+test('the quick part matches the sample of the owner word for word', () => {
+  const tasks = [
+    scheduled('Медиа: Кинопоиск', '2026-12-22 10:00'),
+    scheduled('Медиа: Иванов №17–18', '2026-12-21 10:00'),
+    task(
+      'Медиа: обсудить инфраструктуру и шифрование',
+      'run: scheduled\nat: 2026-12-21 11:00\nreminder: yes',
+    ),
+    scheduled('урок английского', '2026-12-19 08:30'),
+    scheduled('Медиа: Петров', '2026-12-21 10:00'),
+    scheduled('Медиа: Сорокин', '2026-12-20 10:00'),
+  ]
+  assert.equal(summary({ limits: week(9, 140), tasks }), SAMPLE_QUICK)
+})
+
+test('runs of a day merge only with the same time, icon and prefix before a colon', () => {
+  const tasks = [
+    scheduled('Медиа: Иванов', '2026-12-21 10:00'),
+    scheduled('Медиа: Петров', '2026-12-21 10:00'),
+    scheduled('Медиа: Сорокин', '2026-12-21 10:30'),
+    task(
+      'Медиа: обсудить',
+      'run: scheduled\nat: 2026-12-21 10:00\nreminder: yes',
+    ),
+    scheduled('Англ: урок', '2026-12-21 10:00'),
+    scheduled('разбор', '2026-12-21 10:00'),
+    scheduled('разбор', '2026-12-21 10:00'),
+    scheduled('Медиа: Кинопоиск', '2026-12-22 10:00'),
+  ]
+  assert.deepEqual(days(summary({ tasks })), [
+    [
+      'Понедельник:',
+      '• 🤖 10:00 — Медиа: Иванов, Петров',
+      '• 👨‍💻 10:00 — Медиа: обсудить',
+      '• 🤖 10:00 — Англ: урок',
+      '• 🤖 10:00 — разбор',
+      '• 🤖 10:00 — разбор',
+      '• 🤖 10:30 — Медиа: Сорокин',
+    ].join('\n'),
+    'Вторник:\n• 🤖 10:00 — Медиа: Кинопоиск',
   ])
 })
 
@@ -277,35 +339,39 @@ test('the limit line is the second line, right after the date, and the blank lin
   assert.equal(
     summary({ limits: week(4, 140), sessions: [asking], tasks }),
     [
-      '18 декабря, пятница\n🟢 осталось 96% лимита на 5 дней',
+      '18 декабря, пятница\n96% лимита на 5 дней 🟢',
       'Нужно от тебя:\n1. «Черновики»: выложить?',
-      'Завтра:\n1. 🤖 08:30 — урок',
+      'Завтра:\n• 🤖 08:30 — урок',
     ].join('\n\n'),
   )
   assert.equal(
     summary({ limits: week(4, 140) }),
-    '18 декабря, пятница\n🟢 осталось 96% лимита на 5 дней',
+    '18 декабря, пятница\n96% лимита на 5 дней 🟢',
   )
 })
 
 test('the limit line tells the pace of the week, what is left and for how long', () => {
   // A sixth of the week is behind, 4% is used.
-  assert.equal(lastBlock(week(4, 140)), '🟢 осталось 96% лимита на 5 дней')
-  assert.equal(lastBlock(week(17, 140)), '🟡 осталось 83% лимита на 5 дней')
-  assert.equal(lastBlock(week(40, 140)), '🔴 осталось 60% лимита на 5 дней')
-  assert.equal(lastBlock(week(50, 50)), '🟢 осталось 50% лимита на 2 дня')
-  assert.equal(lastBlock(week(50, 30)), '🟢 осталось 50% лимита на 1 день')
-  assert.equal(lastBlock(week(90, 10)), '🟡 осталось 10% лимита до 20:00')
+  assert.equal(lastBlock(week(4, 140)), '96% лимита на 5 дней 🟢')
+  assert.equal(lastBlock(week(17, 140)), '83% лимита на 5 дней 🟡')
+  assert.equal(lastBlock(week(40, 140)), '60% лимита на 5 дней 🔴')
+  assert.equal(lastBlock(week(50, 50)), '50% лимита на 2 дня 🟢')
+  assert.equal(lastBlock(week(50, 30)), '50% лимита на 1 день 🟢')
+  assert.equal(lastBlock(week(90, 10)), '10% лимита до 20:00 🟡')
   assert.equal(lastBlock({}), '', 'no reading, no line')
 })
 
 test('the limit line says whether the gateway starts the open idle tasks', () => {
   const idle = [task('a', 'run: idle'), task('b', 'run: idle')]
   const last = (limits: LimitsSnapshot) => lastBlock(limits, idle)
-  assert.ok(
-    last(week(10, 140)).endsWith('; idle-задачи (2) ждут свободного лимита'),
+  assert.equal(
+    last(week(10, 140)),
+    '90% лимита на 5 дней 🟢; idle-задачи (2) ждут свободного лимита',
   )
-  assert.ok(last(week(4, 60)).endsWith('; idle-задачи (2) шлюз запустит'))
+  assert.equal(
+    last(week(4, 60)),
+    '96% лимита на 2 дня 🟢; idle-задачи (2) шлюз запустит',
+  )
 })
 
 function executor(store: Store, title: string, threadId?: number): SessionRow {

@@ -123,7 +123,7 @@ const scheduling = {
     .boolean()
     .optional()
     .describe(
-      'The owner takes part: something they do themselves, or a discussion or decision with them, even when an executor or the assistant runs it. Not for work done without the owner. The status summary marks it with a person instead of a robot',
+      'The owner takes part: something they do themselves, or a discussion or decision with them, even when an executor or the assistant runs it. Not for work done without the owner. The status summary marks it with 👨‍💻 (a person at a laptop) instead of 🤖',
     ),
   report: z
     .enum(['always', 'important', 'silent'])
