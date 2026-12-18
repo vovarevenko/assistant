@@ -119,6 +119,12 @@ const scheduling = {
     .boolean()
     .optional()
     .describe('Multi-agent mode for large tasks'),
+  reminder: z
+    .boolean()
+    .optional()
+    .describe(
+      'A reminder to the owner about something they do themselves, not work for the assistant or an executor. The status summary marks it with a person instead of a robot',
+    ),
   report: z
     .enum(['always', 'important', 'silent'])
     .optional()

@@ -34,6 +34,7 @@ test('the settings block is read and removed from the human text', () => {
     'project: english',
     'model: sonnet',
     'ultracode: yes',
+    'reminder: yes',
     'lead: 2d',
     '```',
   ].join('\n')
@@ -45,6 +46,7 @@ test('the settings block is read and removed from the human text', () => {
     project: 'english',
     model: 'sonnet',
     ultracode: true,
+    reminder: true,
     lead: '2d',
   })
 })
@@ -64,6 +66,7 @@ test('rendering and parsing are inverse, and defaults produce no block', () => {
     at: '2026-12-21 15:00',
     repeat: '1w',
     project: 'blog',
+    reminder: true,
     report: 'silent',
   }
   assert.deepEqual(parseTask(withMeta('Task text', meta)), {

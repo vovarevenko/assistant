@@ -37,6 +37,8 @@ export interface TaskDraft {
   model?: string
   effort?: string
   ultracode?: boolean
+  /** A reminder to the owner about something they do themselves; the summary marks it 👤. */
+  reminder?: boolean
   report?: ReportMode
 }
 
@@ -89,6 +91,7 @@ function mergeMeta(meta: TaskMeta, draft: TaskDraft): TaskMeta {
     if (value !== undefined) merged[key] = value === '' ? undefined : value
   }
   if (draft.ultracode !== undefined) merged.ultracode = draft.ultracode
+  if (draft.reminder !== undefined) merged.reminder = draft.reminder
   // A task with a time but no explicit mode is a scheduled task.
   if (merged.at && merged.run === 'now') merged.run = 'scheduled'
   return merged

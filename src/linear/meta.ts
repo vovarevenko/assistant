@@ -31,6 +31,11 @@ export interface TaskMeta {
   model?: string
   effort?: string
   ultracode?: boolean
+  /**
+   * The task reminds the owner of something they do themselves, not work for the assistant. Only
+   * the status summary tells the two apart; the scheduler runs both the same way.
+   */
+  reminder?: boolean
   report: ReportMode
 }
 
@@ -85,6 +90,9 @@ export function parseTask(description: string | null | undefined): {
       case 'ultracode':
         meta.ultracode = TRUE_WORDS.has(value.toLowerCase())
         break
+      case 'reminder':
+        meta.reminder = TRUE_WORDS.has(value.toLowerCase())
+        break
       default:
         break
     }
@@ -105,6 +113,7 @@ export function renderMeta(meta: TaskMeta): string {
   if (meta.model) lines.push(`model: ${meta.model}`)
   if (meta.effort) lines.push(`effort: ${meta.effort}`)
   if (meta.ultracode) lines.push('ultracode: yes')
+  if (meta.reminder) lines.push('reminder: yes')
   if (meta.report !== 'important') lines.push(`report: ${meta.report}`)
   return lines.length > 0 ? ['```assistant', ...lines, '```'].join('\n') : ''
 }
