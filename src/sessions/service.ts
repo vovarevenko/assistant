@@ -449,6 +449,7 @@ export class Sessions {
     firstText: string,
   ): Promise<SessionRow> {
     const title = clip(firstText, TITLE_LIMIT) || t('session.new')
+    if (threadId !== undefined) this.markReadyThread(chatId, threadId)
     const thread =
       threadId ??
       (await this.transport.createThread(chatId, title, { assistant: true }))
@@ -461,6 +462,27 @@ export class Sessions {
       threadId: thread ?? null,
       title,
     })
+  }
+
+  /**
+   * Puts the assistant icon on a thread Telegram opened itself, which the gateway did not
+   * create with it. Does not hold the answer back; a failure only goes to the log.
+   */
+  private markReadyThread(chatId: number, threadId: number): void {
+    void this.transport
+      .markAssistantThread(chatId, threadId)
+      .then(marked => {
+        if (!marked)
+          log.warn('assistant thread icon not set', { chatId, threadId })
+        return undefined
+      })
+      .catch((error: unknown) => {
+        log.warn('assistant thread icon failed', {
+          chatId,
+          threadId,
+          error: String(error),
+        })
+      })
   }
 
   /** Stops the running turn of the session that owns a thread or a draft. */
@@ -1387,7 +1409,8 @@ export class Sessions {
    * before the icons existed have none. Tried again at the next start while Telegram has no icon.
    */
   async markAssistantThreads(): Promise<void> {
-    const key = 'assistant-thread-icons'
+    // The number goes up when threads can have missed the icon again.
+    const key = 'assistant-thread-icons-2'
     if (this.store.kvGet<boolean>(key)) {
       log.info('assistant thread icons: already done, skipped')
       return
@@ -1848,6 +1871,7 @@ export class Sessions {
   ): SessionRow | undefined {
     const known = this.sessionOf(ref)
     if (known || ref.threadId === undefined) return known
+    this.markReadyThread(ref.chatId, ref.threadId)
     const realm = this.realmOfChat(ref.chatId)
     const created = this.store.createSession({
       kind: 'assistant',

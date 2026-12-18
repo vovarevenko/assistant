@@ -2646,3 +2646,40 @@ test('open assistant threads are marked once, executor ones are left alone', asy
   await sessions.markAssistantThreads()
   assert.deepEqual(transport.marked, [5], 'the second start marks nothing')
 })
+
+test('an assistant session in a thread Telegram opened marks it, one in a thread of its own does not', async () => {
+  const { sessions, transport, store } = await setup()
+  await sessions.receive({
+    chatId: PRIMARY_ID,
+    messageId: 1,
+    threadId: 40,
+    text: 'hi',
+  })
+  assert.deepEqual(transport.marked, [40])
+  assert.deepEqual(transport.createdAssistant, [])
+
+  await sessions.receive({ chatId: PRIMARY_ID, messageId: 2, text: 'again' })
+  assert.deepEqual(
+    transport.marked,
+    [40],
+    'a thread the gateway creates has the icon',
+  )
+  assert.equal(transport.createdAssistant.length, 1)
+
+  sessions.commandSession({ chatId: PRIMARY_ID, threadId: 41 }, '/status')
+  assert.deepEqual(transport.marked, [40, 41])
+
+  store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/x',
+    chatId: PRIMARY_ID,
+    threadId: 42,
+  })
+  sessions.commandSession({ chatId: PRIMARY_ID, threadId: 42 }, '/status')
+  assert.deepEqual(
+    transport.marked,
+    [40, 41],
+    'an executor thread is left alone',
+  )
+})
