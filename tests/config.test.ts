@@ -118,7 +118,14 @@ test('iCloud credentials switch on both the calendar and the mail', () => {
       ICLOUD_USERNAME: 'me@icloud.com',
       ICLOUD_APP_PASSWORD: 'pw',
     }),
-    ['calendar', 'mail'],
+    ['calendar', 'mail', 'subscriptions'],
+  )
+  assert.deepEqual(
+    connectorNames({
+      ICLOUD_CALENDAR_SUBSCRIPTIONS:
+        'webcal://calendars.example.com/a.ics https://calendars.example.com/b.ics',
+    }),
+    ['subscriptions'],
   )
 })
 

@@ -83,6 +83,7 @@ const EnvSchema = z.object({
   ICLOUD_USERNAME: z.string().optional(),
   ICLOUD_APP_PASSWORD: z.string().optional(),
   ICLOUD_MAIL_USERNAME: z.string().optional(),
+  ICLOUD_CALENDAR_SUBSCRIPTIONS: z.string().optional(),
   CLOUDFLARE_API_TOKEN: z.string().optional(),
 
   APPLE_MUSIC_TEAM_ID: z.string().optional(),
@@ -111,6 +112,7 @@ export const REALM_KEYS: readonly string[] = [
   'ICLOUD_USERNAME',
   'ICLOUD_APP_PASSWORD',
   'ICLOUD_MAIL_USERNAME',
+  'ICLOUD_CALENDAR_SUBSCRIPTIONS',
   'CLOUDFLARE_API_TOKEN',
   'LINEAR_CLIENT_ID',
   'LINEAR_CLIENT_SECRET',
@@ -226,6 +228,8 @@ export interface Config {
       /** IMAP login when the Apple ID is not the iCloud mail address. */
       mailUsername?: string
     }
+    /** Feed addresses of subscribed calendars that iCloud does not give over CalDAV. */
+    calendarSubscriptions: string[]
     cloudflareToken?: string
   }
   /**
@@ -321,6 +325,17 @@ export function parseConfig(
   }
   if (Boolean(e.ICLOUD_USERNAME) !== Boolean(e.ICLOUD_APP_PASSWORD)) {
     problems.push('ICLOUD_USERNAME and ICLOUD_APP_PASSWORD are set together')
+  }
+  const subscriptions = (e.ICLOUD_CALENDAR_SUBSCRIPTIONS ?? '')
+    .split(/[\s,]+/)
+    .filter(Boolean)
+  for (const [index, address] of subscriptions.entries()) {
+    // The address itself is not repeated: a private feed carries its token in it.
+    if (!/^(webcals?|https?):\/\/[^/\s]+/i.test(address)) {
+      problems.push(
+        `ICLOUD_CALENDAR_SUBSCRIPTIONS: address ${String(index + 1)} is not a webcal:// or https:// address`,
+      )
+    }
   }
   const appleMusic = [
     e.APPLE_MUSIC_TEAM_ID,
@@ -458,6 +473,7 @@ export function parseConfig(
               mailUsername: e.ICLOUD_MAIL_USERNAME,
             }
           : undefined,
+      calendarSubscriptions: subscriptions,
       cloudflareToken: e.CLOUDFLARE_API_TOKEN,
     },
     appleMusic: musicKey,
