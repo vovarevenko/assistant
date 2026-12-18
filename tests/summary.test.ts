@@ -215,3 +215,85 @@ test('the limit line says whether the gateway starts the open idle tasks', () =>
   )
   assert.ok(last(week(4, 60)).endsWith('; idle-задачи (2) шлюз запустит'))
 })
+
+function executor(store: Store, title: string, threadId?: number): SessionRow {
+  const session = store.createSession({
+    kind: 'executor',
+    cwd: '/w',
+    title,
+    threadId: threadId ?? null,
+  })
+  const row = store.getSession(session.id)
+  assert.ok(row)
+  return row
+}
+
+test('the work block lists running executors with minutes, then queued ones, after the questions', () => {
+  const store = new Store(':memory:')
+  const young = executor(store, 'blog · шапка', 4)
+  const old = executor(store, 'blog · подвал')
+  const waiting = executor(store, 'api · тесты', 5)
+  const idle = executor(store, 'api · простой')
+  const assistant = sessionAsking(store, 'ждёт исполнителя', '', {})
+  store.updateSession(assistant.id, { turn_status: '' })
+  const asking = sessionAsking(store, 'Черновики', 'выложить?')
+  const states = new Map([
+    [young.id, { running: true, queued: false, since: NOW - 5.5 * 60_000 }],
+    [old.id, { running: true, queued: false, since: NOW - 42 * 60_000 }],
+    [waiting.id, { running: false, queued: true }],
+    [assistant.id, { running: true, queued: false, since: NOW - 60_000 }],
+  ])
+  const text = summary({
+    sessions: [
+      young,
+      old,
+      waiting,
+      idle,
+      asking,
+      store.getSession(assistant.id) ?? assistant,
+    ],
+    threadLink: link,
+    work: session =>
+      states.get(session.id) ?? { running: false, queued: false },
+  })
+  assert.equal(
+    text,
+    [
+      '18 декабря, пятница',
+      'Нужно от тебя:\n1. «Черновики»: выложить?',
+      [
+        'В работе:',
+        '1. «blog · подвал», 42 мин',
+        '2. [blog · шапка](https://t.me/bot/4), 5 мин',
+        '3. [api · тесты](https://t.me/bot/5), в очереди',
+      ].join('\n'),
+    ].join('\n\n'),
+  )
+})
+
+test('the work block is left out when no executor runs or waits', () => {
+  const store = new Store(':memory:')
+  const idle = executor(store, 'api · простой')
+  assert.equal(
+    summary({
+      sessions: [idle],
+      work: () => ({ running: false, queued: false }),
+    }),
+    '18 декабря, пятница',
+  )
+  assert.equal(summary({ sessions: [idle] }), '18 декабря, пятница')
+})
+
+test('a running executor whose start is unknown is listed without minutes', () => {
+  const store = new Store(':memory:')
+  const row = executor(store, 'blog · шапка')
+  assert.equal(
+    needs(
+      summary({
+        sessions: [row],
+        work: () => ({ running: true, queued: false }),
+      }),
+    ),
+    'В работе:\n1. «blog · шапка»',
+  )
+})

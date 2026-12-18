@@ -283,6 +283,8 @@ export class Sessions {
   private readonly waiting: { sessionId: string; input: TurnInput }[] = []
   private readonly listeners: TurnListener[] = []
   private readonly reports = new Map<string, TaskReport>()
+  /** When the turn that runs now began, for the summary: kept in memory, a restart cuts turns anyway. */
+  private readonly turnStarted = new Map<string, number>()
   /** Statuses declared during the running turn, stored when the turn ends. */
   private readonly statuses = new Map<string, TurnStatus>()
   /** Set on shutdown: a turn that ends from now on was cut short by the restart. */
@@ -512,6 +514,12 @@ export class Sessions {
 
   // --- Turns ------------------------------------------------------------------------------
 
+  private markRunning(sessionId: string): void {
+    this.store.updateSession(sessionId, { status: 'running' })
+    if (!this.turnStarted.has(sessionId))
+      this.turnStarted.set(sessionId, Date.now())
+  }
+
   /**
    * Hands an input to a session, starting its process when needed. The first process of an
    * executor waits for the clone of its project's repository; `cloned` marks the input handed on
@@ -532,7 +540,7 @@ export class Sessions {
       (!this.draining || live.busy)
     ) {
       live.push(input)
-      this.store.updateSession(session.id, { status: 'running' })
+      this.markRunning(session.id)
       return
     }
     if (this.draining || this.stopping) {
@@ -559,7 +567,7 @@ export class Sessions {
         return
       }
       this.spawn(session).push(input)
-      this.store.updateSession(session.id, { status: 'running' })
+      this.markRunning(session.id)
     } catch (error) {
       this.startFailed(session, error)
     }
@@ -959,9 +967,11 @@ export class Sessions {
           ? { resume: '', resume_origin: '' }
           : { resume: 'due', resume_origin: originOf(outcome.inputs) }
     const now = Date.now()
+    const stillRunning = !this.stopping && this.live.get(session.id)?.busy
+    if (stillRunning) this.turnStarted.set(session.id, now)
+    else this.turnStarted.delete(session.id)
     this.store.updateSession(session.id, {
-      status:
-        !this.stopping && this.live.get(session.id)?.busy ? 'running' : 'idle',
+      status: stillRunning ? 'running' : 'idle',
       last_activity_at: now,
       // A turn cut by a restart told the owner nothing: the last answer stays as it was.
       ...(this.stopping
@@ -2098,6 +2108,7 @@ export class Sessions {
         ? this.realmByKey(where.self.realm)
         : this.realmOfChat(where.chatId)
     const { config } = realm
+    const queued = new Set(this.waiting.map(entry => entry.sessionId))
     return quickSummary({
       now,
       timezone: config.owner.timezone,
@@ -2108,6 +2119,13 @@ export class Sessions {
       policy: config.limits,
       self: 'self' in where ? where.self : undefined,
       threadLink: threadId => this.transport.threadLink(threadId),
+      work: session => ({
+        running:
+          this.live.get(session.id)?.busy === true ||
+          session.status === 'running',
+        queued: queued.has(session.id),
+        since: this.turnStarted.get(session.id),
+      }),
     })
   }
 

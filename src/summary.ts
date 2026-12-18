@@ -11,11 +11,12 @@ import { wallClock, zonedToEpoch } from './time.ts'
 
 /**
  * The part of the status summary the gateway computes on its own, without a model: the date,
- * the questions sessions wait an answer to, the next scheduled tasks and the line of the weekly
+ * the questions sessions wait an answer to, the executors at work, the next scheduled tasks and the line of the weekly
  * limit. `/status` sends it at once, and the `status` skill takes the same text through a tool,
  * so that both tell the same numbers.
  */
 
+const MINUTE = 60_000
 const HOUR = 3_600_000
 const WEEK_HOURS = 7 * 24
 /** How many scheduled tasks the summary lists. */
@@ -46,6 +47,12 @@ export interface QuickSummaryInput {
   self?: SessionRow
   /** Link to the Telegram thread of a session, when the transport can build one. */
   threadLink?: (threadId: number) => string | undefined
+  /** What a session does right now; `since` is when its running turn began, when known. */
+  work?: (session: SessionRow) => {
+    running: boolean
+    queued: boolean
+    since?: number
+  }
 }
 
 const numbered = (items: string[]) =>
@@ -64,6 +71,16 @@ function dateLine(now: number, timezone: string, language: string): string {
     timeZone: timezone,
   }).format(now)
   return `${day}, ${weekday}`
+}
+
+/** A link to the thread of a session, or its title in guillemets when there is no link. */
+function threadName(session: SessionRow, input: QuickSummaryInput): string {
+  const title = session.title || t('session.untitled')
+  const link =
+    session.thread_id === null
+      ? undefined
+      : input.threadLink?.(session.thread_id)
+  return link ? `[${title}](${link})` : t('summary.thread', { title })
 }
 
 /**
@@ -89,16 +106,41 @@ function questions(input: QuickSummaryInput): string[] {
         session.last_activity_at >= freshSince,
     )
     .map(session => {
-      const title = session.title || t('session.untitled')
-      const link =
-        session.thread_id === null
-          ? undefined
-          : input.threadLink?.(session.thread_id)
-      const thread = link
-        ? `[${title}](${link})`
-        : t('summary.thread', { title })
+      const thread = threadName(session, input)
       return session.turn_note ? `${thread}: ${session.turn_note}` : thread
     })
+}
+
+/**
+ * Executors at work: the running ones with how long their turn has gone on, then the ones that
+ * wait for a free slot. Sessions of the assistant are left out: they only wait for an executor.
+ */
+function working(input: QuickSummaryInput): string[] {
+  const { work } = input
+  if (!work) return []
+  const states = input.sessions
+    .filter(session => session.kind === 'executor')
+    .map(session => ({ session, state: work(session) }))
+  const running = states
+    .filter(({ state }) => state.running)
+    .toSorted(
+      (a, b) => (a.state.since ?? Infinity) - (b.state.since ?? Infinity),
+    )
+    .map(({ session, state }) => {
+      const thread = threadName(session, input)
+      if (state.since === undefined) return thread
+      const minutes = Math.max(
+        0,
+        Math.floor((input.now - state.since) / MINUTE),
+      )
+      return `${thread}, ${t('summary.minutes', { minutes })}`
+    })
+  const queued = states
+    .filter(({ state }) => !state.running && state.queued)
+    .map(
+      ({ session }) => `${threadName(session, input)}, ${t('summary.queued')}`,
+    )
+  return [...running, ...queued]
 }
 
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
@@ -188,10 +230,12 @@ export function limitLine(input: QuickSummaryInput): string {
 /** The date and the blocks the gateway knows, in the order and form of the summary. */
 export function quickSummary(input: QuickSummaryInput): string {
   const asked = questions(input)
+  const active = working(input)
   const planned = schedule(input)
   const limit = limitLine(input)
   const blocks = [
     asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
+    active.length > 0 ? `${t('summary.working')}\n${numbered(active)}` : '',
     planned.length > 0 ? `${t('summary.schedule')}\n${numbered(planned)}` : '',
     limit,
   ].filter(Boolean)
