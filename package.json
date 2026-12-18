@@ -12,7 +12,7 @@
     "check:code": "run-p --continue-on-error lint:*",
     "check:format": "oxfmt --check",
     "check:types": "tsc --noEmit",
-    "check:test": "node --disable-warning=ExperimentalWarning --test \"tests/**/*.test.ts\"",
+    "check:test": "node --disable-warning=ExperimentalWarning --import ./tests/setup.ts --test \"tests/**/*.test.ts\"",
     "fix": "run-s fix:*",
     "fix:code": "run-s \"lint:ox --fix\" \"lint:es --fix\"",
     "fix:format": "oxfmt --write"

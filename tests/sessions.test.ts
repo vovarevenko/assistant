@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1497,6 +1498,8 @@ test('a PATH entry the gateway cannot look into or follow holds no program and r
     assert.equal(started.project, 'site')
   } finally {
     process.env.PATH = path
+    // A folder without access cannot be removed with the rest.
+    chmodSync(join(odd, 'closed'), 0o700)
   }
 })
 
