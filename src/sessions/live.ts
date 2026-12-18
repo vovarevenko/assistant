@@ -122,6 +122,17 @@ export class DraftStream {
   }
 }
 
+/**
+ * The draft line for a running tool: `mcp__calendar__list_events` becomes `list events…`.
+ * The name is the model's input to the chat, and the draft is Markdown: it is escaped, or its
+ * underscores would turn into emphasis and eat themselves.
+ */
+export function toolStatus(toolName: string | undefined): string {
+  const tool = (toolName ?? '').split('__').at(-1)?.replaceAll('_', ' ').trim()
+  const words = tool === undefined || tool === '' ? 'tool' : tool
+  return `${words.replaceAll(/[\\`*_{}[\]()#+\-.!|~>=<]/g, '\\$&')}…`
+}
+
 interface StreamEvent {
   type: string
   delta?: { type: string; text?: string }
@@ -381,8 +392,11 @@ export class LiveSession {
         this.draftSplit = false
         this.draft.setStatus('')
       } else if (event.content_block?.type === 'tool_use') {
-        if (splitsAnswer(event.content_block.name)) this.draftSplit = true
-        this.draft.setStatus(`${event.content_block.name ?? 'tool'}…`)
+        // The end-of-turn tools are bookkeeping, not work worth a line in the draft.
+        if (splitsAnswer(event.content_block.name)) {
+          this.draftSplit = true
+          this.draft.setStatus(toolStatus(event.content_block.name))
+        }
       }
     } else if (
       event.type === 'content_block_delta' &&

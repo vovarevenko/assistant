@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 
-import { DraftStream } from '../src/sessions/live.ts'
+import { DraftStream, toolStatus } from '../src/sessions/live.ts'
 
 test('a draft is sent when its body changes and is not renewed while it stays the same', () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'] })
@@ -38,4 +38,12 @@ test('a draft is sent when its body changes and is not renewed while it stays th
   } finally {
     mock.timers.reset()
   }
+})
+
+test('the status of a tool is plain words and carries no Markdown of the tool name', () => {
+  assert.equal(toolStatus('Bash'), 'Bash…')
+  assert.equal(toolStatus('mcp__calendar__list_events'), 'list events…')
+  assert.equal(toolStatus('mcp__a__b-c*d'), 'b\\-c\\*d…')
+  assert.equal(toolStatus(undefined), 'tool…')
+  assert.doesNotMatch(toolStatus('mcp__assistant__reply_now'), /_/)
 })
