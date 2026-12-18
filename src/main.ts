@@ -212,17 +212,20 @@ async function main(): Promise<void> {
     ),
   )
 
-  let stopping = false
-  const shutdown = (signal: string) => {
-    if (stopping) return
-    stopping = true
-    log.info('shutting down', { signal })
-    stopScheduler()
-    stopOutboxes()
+  // A stop is graceful: the gateway starts no new turn, keeps answering the owner (buttons,
+  // stops, messages that join a running turn), and waits for the running turns to end. What is
+  // still running when the time is up, or at a second signal, is cut and taken up at the next
+  // start; inputs for new turns wait on disk.
+  let phase: 'running' | 'draining' | 'stopping' = 'running'
+  const stop = () => {
+    if (phase === 'stopping') return
+    phase = 'stopping'
     sessions.shutdown()
     http.close()
-    void bot
-      .stop()
+    void sessions
+      // Processes still alive at the exit are killed by systemd with SIGKILL.
+      .waitForProcesses(10_000)
+      .then(() => bot.stop())
       .catch(() => undefined)
       .then(() => Promise.all(homes.map(home => home.sync())))
       .finally(() => {
@@ -230,7 +233,33 @@ async function main(): Promise<void> {
         process.exit(0)
       })
     // A session process that ignores the stop must not keep the service from restarting.
-    setTimeout(() => process.exit(0), 15_000).unref()
+    setTimeout(() => process.exit(0), 20_000).unref()
+  }
+  const shutdown = (signal: string) => {
+    if (phase === 'draining') {
+      log.info('stopping at once', { signal })
+      stop()
+      return
+    }
+    if (phase !== 'running') return
+    phase = 'draining'
+    stopScheduler()
+    stopOutboxes()
+    sessions.beginStop()
+    const waitMs = config.sessions.drainSeconds * 1000
+    log.info('shutting down: waiting for the running turns', {
+      signal,
+      sessions: sessions.busySessions(),
+      seconds: config.sessions.drainSeconds,
+    })
+    void (async () => {
+      const ended = await sessions.waitForTurns(waitMs)
+      if (!ended)
+        log.warn('turns cut by the stop: taken up after the start', {
+          sessions: sessions.busySessions(),
+        })
+      stop()
+    })()
   }
   process.on('SIGTERM', () => {
     shutdown('SIGTERM')
@@ -248,10 +277,12 @@ async function main(): Promise<void> {
   const updated = takeMarker(join(config.paths.state, 'update.json'))
   const rolledBack = takeMarker(join(config.paths.state, 'rollback.json'))
   rmSync(join(config.paths.state, 'update.failures'), { force: true })
+  // Turns the restart cut short are taken up, the deploy that caused it hears how it ended, and
+  // inputs the stopping gateway kept are handed on.
   if (rolledBack) {
     const failed = short(rolledBack.failed)
     const restored = short(rolledBack.restored)
-    const reported = sessions.reportRestart(
+    const reported = sessions.resumeAfterRestart(
       `the new version ${failed} did not start, the gateway went back to ${restored}.`,
     )
     if (!reported) {
@@ -262,7 +293,7 @@ async function main(): Promise<void> {
   } else if (updated) {
     const previous = short(updated.previous)
     const current = short(updated.current)
-    const reported = sessions.reportRestart(
+    const reported = sessions.resumeAfterRestart(
       `the update was applied: ${previous} → ${current}.`,
     )
     if (!reported) {
@@ -270,7 +301,7 @@ async function main(): Promise<void> {
         silent: true,
       })
     }
-  }
+  } else sessions.resumeAfterRestart()
   // A restart for any other reason must not be mistaken for the end of a deploy, and a deploy
   // the restart cut short in another realm has nothing left to report to.
   sessions.forgetDeploys()

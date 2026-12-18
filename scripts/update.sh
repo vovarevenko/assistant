@@ -42,9 +42,11 @@ mkdir -p "$state"
 printf '{"previous":"%s","current":"%s"}\n' "$previous" "$target" > "$state/update.json"
 
 # The service restarts whenever its main process exits, so stopping that process is the restart.
+# The gateway first lets its running turns end (SESSION_DRAIN_SECONDS at most) and keeps what
+# comes meanwhile for the new version; the script does not wait for it.
 pid="$(systemctl show --property MainPID --value assistant.service 2>/dev/null || echo 0)"
 if [[ "${pid:-0}" -gt 0 ]]; then
-  say "The checks passed. Restarting the gateway."
+  say "The checks passed. The gateway restarts once its running turns end."
   kill -TERM "$pid"
 else
   say "The checks passed. The service is not running: start the gateway by hand."

@@ -217,6 +217,43 @@ const backgroundKey = (chatId: number) => `background:${String(chatId)}`
 const deployKey = (realm: string) =>
   realm === MAIN_REALM ? 'deploy:origin' : `deploy:origin:${realm}`
 
+/** Inputs a stopping gateway did not start a turn for: they wait on disk for the next start. */
+const DEFERRED_KEY = 'deferred'
+
+/** An input handed to a session; kept on disk while it waits for a restart. */
+export interface PendingInput {
+  sessionId: string
+  input: TurnInput
+}
+
+/** Asks a session to take up the turn a restart cut short. */
+const CONTINUE_CUT_TURN =
+  'A restart of the gateway cut your previous turn short, and the gateway has started again. Continue from where you stopped. First check what is already done (files, git, the state of the tools), and do not repeat a step with effects outside that already went through. If the work was finished, give the answer you would have given.'
+
+/** Tells the session that asked for a deploy how it ended. */
+const deployOutcome = (outcome: string) =>
+  `A deploy started in this conversation restarted the gateway, which may have cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`
+
+/**
+ * Who the turn that takes up a cut one answers: the party of the cut turn. A turn cut by a crash
+ * left no record of it, so it is told from the session: the one that started it, a task, or the
+ * owner.
+ */
+function continuationOrigin(session: SessionRow): TurnOrigin {
+  const stored = session.resume_origin
+  if (stored === 'owner' || stored === 'assistant' || stored === 'scheduler')
+    return stored
+  if (session.parent_id) return 'assistant'
+  return session.task_id ? 'scheduler' : 'owner'
+}
+
+/** The party a turn answered: the session that sent any of its inputs, else a task, else the owner. */
+function originOf(inputs: readonly TurnInput[]): TurnOrigin {
+  if (inputs.some(input => input.origin === 'assistant')) return 'assistant'
+  if (inputs.some(input => input.origin === 'scheduler')) return 'scheduler'
+  return 'owner'
+}
+
 /**
  * Sessions: the conversations between the owner and agents.
  * One Telegram thread is one session. A session of kind `assistant` has the personal
@@ -249,6 +286,13 @@ export class Sessions {
   private readonly statuses = new Map<string, TurnStatus>()
   /** Set on shutdown: a turn that ends from now on was cut short by the restart. */
   private stopping = false
+  /**
+   * Set when the gateway is about to stop: running turns go on to their end, and no new turn
+   * starts; inputs for one wait on disk for the next start.
+   */
+  private draining = false
+  /** Sessions whose thread heard during this stop that their message waits for the restart. */
+  private readonly toldDeferred = new Set<string>()
   private readonly retried = new Set<string>()
   /** Number of tool calls of a session waiting for the owner's confirmation. */
   private readonly asking = new Map<string, number>()
@@ -452,20 +496,31 @@ export class Sessions {
    */
   dispatch(session: SessionRow, input: TurnInput, cloned = false): void {
     // Kept apart from the transcript, so that a turn cut short still shows what was asked.
-    if (input.origin === 'owner' && !cloned)
+    if (input.origin === 'owner' && !cloned && !input.continued)
       this.store.updateSession(session.id, {
         last_request: clip(input.text, REQUEST_LIMIT),
       })
     const live = this.live.get(session.id)
-    if (live && !live.isClosed) {
+    // A stopping gateway lets a running turn take what joins it, and starts no turn of its own.
+    if (
+      live &&
+      !live.isClosed &&
+      !this.stopping &&
+      (!this.draining || live.busy)
+    ) {
       live.push(input)
       this.store.updateSession(session.id, { status: 'running' })
       return
     }
-    // The owner's own message is never queued behind background work.
+    if (this.draining || this.stopping) {
+      this.defer(session, input)
+      return
+    }
+    // The owner's own message is never queued behind background work; the gateway taking up the
+    // turns a restart cut short is.
     const overCapacity =
       session.kind === 'executor' &&
-      input.origin !== 'owner' &&
+      (input.origin !== 'owner' || input.continued === true) &&
       this.busyExecutors() >= this.config.executor.maxParallel
     if (overCapacity) {
       this.waiting.push({ sessionId: session.id, input })
@@ -538,6 +593,7 @@ export class Sessions {
   }
 
   private drain(): void {
+    if (this.draining || this.stopping) return
     while (
       this.waiting.length > 0 &&
       this.busyExecutors() < this.config.executor.maxParallel
@@ -742,6 +798,10 @@ export class Sessions {
     const outcome: TurnOutcome = elsewhere
       ? { ...ended, ok: false, text: STARTED_ELSEWHERE }
       : ended
+    // Inputs of a process the restart stopped before it began never reached the agent: they wait
+    // for the next start as they are.
+    if (this.stopping && outcome.neverStarted)
+      for (const input of outcome.inputs) this.defer(session, input)
     // A process can report its session before it has taken the input. If that turn was stopped
     // before an answer, the next turn still needs the notice, even in the same process.
     if (
@@ -809,16 +869,28 @@ export class Sessions {
       }
     }
 
-    await Promise.all(
-      this.listeners.map(listener =>
-        listener(session, outcome).catch((error: unknown) => {
-          log.error('turn listener failed', { session: sessionId, error })
-        }),
-      ),
-    )
+    // A turn the gateway takes up after the restart, or whose inputs wait for it, is reported
+    // when the turn after the restart ends.
+    const later =
+      this.stopping &&
+      (outcome.neverStarted ||
+        this.store.getSession(sessionId)?.resume === 'due')
+    if (!later)
+      await Promise.all(
+        this.listeners.map(listener =>
+          listener(session, outcome).catch((error: unknown) => {
+            log.error('turn listener failed', { session: sessionId, error })
+          }),
+        ),
+      )
     if (!this.stopping) this.notifyParent(session, outcome)
 
-    if (this.restartAfterTurn.delete(sessionId) && live && !live.busy)
+    // A stopping gateway keeps no process warm for a follow-up.
+    if (
+      (this.restartAfterTurn.delete(sessionId) || this.draining) &&
+      live &&
+      !live.busy
+    )
       live.close()
     this.drain()
   }
@@ -853,6 +925,16 @@ export class Sessions {
           : 'error'
     // A status only counts for a turn that ended normally: otherwise the outcome is unknown.
     const status = lastTurn === 'ok' ? declared : undefined
+    // A turn cut by the restart is taken up at the next start once: a turn that was itself taken
+    // up is left to the owner, so a turn that brings the gateway down does not run in a loop.
+    // One whose process never began has its inputs waiting as they are.
+    const resume: Partial<SessionRow> = !this.stopping
+      ? { resume: '', resume_origin: '' }
+      : outcome.neverStarted
+        ? {}
+        : session.resume === 'sent'
+          ? { resume: '', resume_origin: '' }
+          : { resume: 'due', resume_origin: originOf(outcome.inputs) }
     const now = Date.now()
     this.store.updateSession(session.id, {
       status:
@@ -870,6 +952,7 @@ export class Sessions {
       turn_note: status ? clip(status.note, SUMMARY_LIMIT) : '',
       waiting_tasks: status?.tasks.join(', ') ?? '',
       handoff: this.parentToTell(session, outcome) ? 'pending' : '',
+      ...resume,
     })
     if (lastTurn !== 'ok') return
     for (const input of outcome.inputs) {
@@ -1552,6 +1635,9 @@ export class Sessions {
 
   /** The deploy that `sessionId` asked for ended without restarting the gateway. */
   noteDeployFinished(sessionId: string): void {
+    // A deploy that ends as the gateway begins to stop is the one that stops it: the session
+    // hears how it ended after the start.
+    if (this.draining || this.stopping) return
     const session = this.store.getSession(sessionId)
     if (!session) return
     const key = deployKey(session.realm)
@@ -1564,22 +1650,168 @@ export class Sessions {
       this.store.kvDelete(deployKey(realm.key))
   }
 
+  // --- Restarts ---------------------------------------------------------------------------
+
+  /** Whether the gateway is stopping: letting its turns end or cutting them. */
+  get isStopping(): boolean {
+    return this.draining || this.stopping
+  }
+
   /**
-   * After a restart caused by a deploy: hands the outcome to the session that asked for it,
-   * so that the conversation gets its ending. Returns false when there is no such session.
-   * Only the main realm administers the instance, so only its deploys hear of the update.
+   * Begins a graceful stop: running turns go on to their end, no new turn starts, and every input
+   * for one, the queued ones included, waits on disk for the next start. Warm processes without a
+   * turn exit.
    */
-  reportRestart(outcome: string): boolean {
-    const key = deployKey(MAIN_REALM)
-    const sessionId = this.store.kvGet<string>(key)
-    this.store.kvDelete(key)
-    const session = sessionId ? this.store.getSession(sessionId) : undefined
-    if (typeof session?.chat_id !== 'number') return false
-    this.dispatch(session, {
-      text: `${GATEWAY_EVENT}\nA deploy started in this conversation restarted the gateway, which may have cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`,
-      origin: 'assistant',
-    })
+  beginStop(): void {
+    if (this.draining || this.stopping) return
+    this.draining = true
+    for (const { sessionId, input } of this.waiting.splice(0)) {
+      const session = this.store.getSession(sessionId)
+      if (session) this.defer(session, input)
+    }
+    for (const live of this.live.values()) if (!live.busy) live.close()
+  }
+
+  /** The sessions with a turn in progress. */
+  busySessions(): string[] {
+    return [...this.live].filter(([, live]) => live.busy).map(([id]) => id)
+  }
+
+  /**
+   * Waits until no turn is in progress, for at most `timeoutMs`. Returns whether every turn
+   * ended in time.
+   */
+  async waitForTurns(timeoutMs: number, pollMs = 1_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs
+    while (this.busySessions().length > 0) {
+      if (Date.now() >= deadline) return false
+      // oxlint-disable-next-line no-await-in-loop -- polls until the turns end or the time is up
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
     return true
+  }
+
+  /** Waits until every session process has exited, for at most `timeoutMs`. */
+  async waitForProcesses(timeoutMs: number, pollMs = 200): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (this.live.size > 0 && Date.now() < deadline)
+      // oxlint-disable-next-line no-await-in-loop -- polls until the processes exit or the time is up
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+  }
+
+  /** Keeps an input on disk until the next start; the owner hears that their message waits. */
+  private defer(session: SessionRow, input: TurnInput): void {
+    const deferred = this.store.kvGet<PendingInput[]>(DEFERRED_KEY) ?? []
+    deferred.push({ sessionId: session.id, input })
+    this.store.kvSet(DEFERRED_KEY, deferred)
+    log.info('input waits for the restart', {
+      session: session.id,
+      origin: input.origin,
+    })
+    const target = this.target(session)
+    if (
+      input.origin !== 'owner' ||
+      input.continued ||
+      !target ||
+      this.stopping ||
+      this.toldDeferred.has(session.id)
+    )
+      return
+    this.toldDeferred.add(session.id)
+    void this.send(target, `_${t('restart.deferred')}_`, { silent: true })
+  }
+
+  /**
+   * What a gateway that has just started hands to its sessions, in order: a request to take up
+   * each turn a restart cut short, the outcome of a deploy that restarted it, and the inputs the
+   * stopping gateway kept for it. A turn is taken up once, and only one a restart cut: a turn the
+   * owner stopped or one that failed is left as it is. Marks what it hands out as handed out.
+   *
+   * `deploy` is the outcome of an update when the start follows one. Only the main realm
+   * administers the instance, so only a deploy of its own hears of it. `deployReported` is false
+   * when no session waits for that outcome.
+   */
+  takeRestartWork(deploy?: string): {
+    work: PendingInput[]
+    deployReported: boolean
+  } {
+    const key = deployKey(MAIN_REALM)
+    const deployId =
+      deploy === undefined ? undefined : this.store.kvGet<string>(key)
+    if (deploy !== undefined) this.store.kvDelete(key)
+    const asked = deployId ? this.store.getSession(deployId) : undefined
+    const deploySession =
+      deploy !== undefined && typeof asked?.chat_id === 'number'
+        ? asked
+        : undefined
+
+    const work: PendingInput[] = []
+    let deployReported = false
+    for (const session of this.store.dueSessions()) {
+      // A session with no conversation to take up has nothing to continue.
+      const resumable =
+        session.claude_session_id !== null ||
+        this.store.kvGet(forkKey(session.id)) !== undefined
+      if (!resumable) {
+        log.warn('a turn cut by the restart has no conversation to take up', {
+          session: session.id,
+        })
+        this.store.updateSession(session.id, { resume: '', resume_origin: '' })
+        continue
+      }
+      const deployHere = deploySession?.id === session.id
+      if (deployHere) deployReported = true
+      this.store.updateSession(session.id, { resume: 'sent' })
+      work.push({
+        sessionId: session.id,
+        input: {
+          text: [
+            GATEWAY_EVENT,
+            CONTINUE_CUT_TURN,
+            ...(deployHere && deploy !== undefined
+              ? [deployOutcome(deploy)]
+              : []),
+          ].join('\n'),
+          origin: continuationOrigin(session),
+          continued: true,
+        },
+      })
+    }
+    if (deploySession && deploy !== undefined && !deployReported) {
+      deployReported = true
+      work.push({
+        sessionId: deploySession.id,
+        input: {
+          text: `${GATEWAY_EVENT}\n${deployOutcome(deploy)}`,
+          origin: 'assistant',
+        },
+      })
+    }
+    const deferred = this.store.kvGet<PendingInput[]>(DEFERRED_KEY) ?? []
+    this.store.kvDelete(DEFERRED_KEY)
+    work.push(...deferred)
+    // The run of a task goes on in its session: the tracker must not start it anew.
+    for (const { sessionId, input } of work) {
+      const session = this.store.getSession(sessionId)
+      if (session?.task_id && input.origin !== 'owner')
+        this.store.markTaskRunning(session.realm, session.task_id, true)
+    }
+    return { work, deployReported }
+  }
+
+  /**
+   * Hands out what a restart left to do (see `takeRestartWork`). Returns false when a deploy
+   * outcome was given and no session waits for it.
+   */
+  resumeAfterRestart(deploy?: string): boolean {
+    const { work, deployReported } = this.takeRestartWork(deploy)
+    for (const { sessionId, input } of work) {
+      const session = this.store.getSession(sessionId)
+      if (session) this.dispatch(session, input)
+    }
+    if (work.length > 0)
+      log.info('work left by the restart handed out', { inputs: work.length })
+    return deployReported
   }
 
   // --- Turn statuses ----------------------------------------------------------------------
@@ -1872,10 +2104,26 @@ export class Sessions {
       .join('\n')
   }
 
-  /** Stops every process. Sessions stay resumable: their transcripts are on disk. */
+  /**
+   * Stops every process. Sessions stay resumable: their transcripts are on disk. Inputs no process
+   * has taken yet wait on disk for the next start.
+   */
   shutdown(): void {
     this.stopping = true
+    for (const [sessionId, live] of this.live) {
+      const session = this.store.getSession(sessionId)
+      const left = live.release()
+      if (session) for (const input of left) this.defer(session, input)
+    }
+    for (const [sessionId, inputs] of this.awaitingClone) {
+      const session = this.store.getSession(sessionId)
+      if (session) for (const input of inputs) this.defer(session, input)
+    }
+    this.awaitingClone.clear()
+    for (const { sessionId, input } of this.waiting.splice(0)) {
+      const session = this.store.getSession(sessionId)
+      if (session) this.defer(session, input)
+    }
     for (const abort of this.aborts.values()) abort.abort()
-    for (const live of this.live.values()) live.close()
   }
 }

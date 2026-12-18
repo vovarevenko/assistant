@@ -314,6 +314,8 @@ test('tasks cached before realms had trackers belong to the main realm', () => {
     INSERT INTO tasks (id, identifier, title, url, state_type, team_id, updated_at, last_run_at, last_outcome)
       VALUES ('1', 'A-1', 'Old', 'https://linear.app/x/issue/A-1', 'unstarted', 'team', '2026-12-08', 7, 'done');
     ALTER TABLE sessions DROP COLUMN task_run;
+    ALTER TABLE sessions DROP COLUMN resume;
+    ALTER TABLE sessions DROP COLUMN resume_origin;
     PRAGMA user_version = 6;
   `)
   db.close()
@@ -349,6 +351,8 @@ test('sessions of earlier task runs learn how their run was reported', () => {
   const db = new DatabaseSync(path)
   db.exec(`
     ALTER TABLE sessions DROP COLUMN task_run;
+    ALTER TABLE sessions DROP COLUMN resume;
+    ALTER TABLE sessions DROP COLUMN resume_origin;
     PRAGMA user_version = 7;
   `)
   db.close()

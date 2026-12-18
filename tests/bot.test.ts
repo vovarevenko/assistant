@@ -192,7 +192,7 @@ test('a restart is reported to a session only when a deploy from that session ca
   })
 
   assert.equal(
-    sessions.reportRestart('the update was applied'),
+    sessions.resumeAfterRestart('the update was applied'),
     false,
     'no deploy was in progress',
   )
@@ -204,7 +204,7 @@ test('a restart is reported to a session only when a deploy from that session ca
   })
   sessions.noteDeployStarted(background.id)
   assert.equal(
-    sessions.reportRestart('the update was applied'),
+    sessions.resumeAfterRestart('the update was applied'),
     false,
     'a session without a chat has nobody to tell',
   )

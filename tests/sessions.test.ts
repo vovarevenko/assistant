@@ -2398,10 +2398,10 @@ test('only a deploy of the main realm hears that it restarted the gateway', asyn
   assert.equal(sessions.activity(ours).deploying, true)
 
   sessions.noteDeployStarted(theirs.id)
-  assert.equal(sessions.reportRestart('the update was applied'), true)
+  assert.equal(sessions.resumeAfterRestart('the update was applied'), true)
   sessions.forgetDeploys()
   assert.equal(sessions.activity(theirs).deploying, false)
-  assert.equal(sessions.reportRestart('the update was applied'), false)
+  assert.equal(sessions.resumeAfterRestart('the update was applied'), false)
 })
 
 test('the gateway clones the repository of a project only into an empty folder and only over https', async () => {

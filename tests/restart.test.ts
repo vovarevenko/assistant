@@ -1,0 +1,338 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+
+import { Limits } from '../src/limits.ts'
+import type { TurnInput, TurnOutcome } from '../src/sessions/live.ts'
+import { Sessions } from '../src/sessions/service.ts'
+import { type SessionRow, Store } from '../src/store.ts'
+import { t } from '../src/texts.ts'
+import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
+
+async function setup(store: Store = new Store(':memory:')) {
+  const config = testConfig()
+  const transport = new FakeTransport()
+  const realms = testRealms(config)
+  const { home } = realms.main
+  await home.ensure()
+  const make = () =>
+    new Sessions({
+      config,
+      store,
+      transport,
+      limits: new Limits(store),
+      realms,
+    })
+  return { store, transport, home, sessions: make(), restarted: make }
+}
+
+function outcome(overrides: Partial<TurnOutcome> = {}): TurnOutcome {
+  return {
+    ok: false,
+    interrupted: false,
+    text: 'aborted',
+    claudeUuid: null,
+    durationMs: 1,
+    inputs: [{ text: 'go', origin: 'owner' }],
+    neverStarted: false,
+    historyNotice: false,
+    ...overrides,
+  }
+}
+
+function getter(store: Store) {
+  return (id: string): SessionRow => {
+    const row = store.getSession(id)
+    assert.ok(row)
+    return row
+  }
+}
+
+test('a turn cut by a restart is due to be taken up once, one the owner stopped never', async () => {
+  const { store, home, sessions, restarted } = await setup()
+  const get = getter(store)
+  const cut = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    claudeSessionId: 'c-1',
+  })
+  const stopped = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 8,
+    claudeSessionId: 'c-2',
+  })
+  sessions.recordTurn(
+    get(stopped.id),
+    outcome({ interrupted: true, text: 'half' }),
+  )
+  assert.equal(get(stopped.id).last_turn, 'stopped')
+  assert.equal(get(stopped.id).resume, '')
+
+  sessions.shutdown()
+  sessions.recordTurn(
+    get(cut.id),
+    outcome({ inputs: [{ text: 'brief', origin: 'assistant' }] }),
+  )
+  assert.equal(get(cut.id).last_turn, 'interrupted')
+  assert.equal(get(cut.id).resume, 'due')
+  assert.equal(get(cut.id).resume_origin, 'assistant')
+
+  const next = restarted()
+  const { work } = next.takeRestartWork()
+  assert.deepEqual(
+    work.map(entry => entry.sessionId),
+    [cut.id],
+    'only the turn the restart cut is taken up',
+  )
+  const [first] = work
+  assert.equal(first?.input.origin, 'assistant', 'it answers the same party')
+  assert.equal(first.input.continued, true)
+  assert.match(first.input.text, /^\[Gateway event/)
+  assert.match(first.input.text, /cut your previous turn short/)
+  assert.equal(get(cut.id).resume, 'sent')
+  assert.deepEqual(next.takeRestartWork().work, [], 'a turn is taken up once')
+
+  // The turn taken up is cut again: it is left to the owner.
+  next.shutdown()
+  next.recordTurn(get(cut.id), outcome())
+  assert.equal(get(cut.id).last_turn, 'interrupted')
+  assert.equal(get(cut.id).resume, '')
+  assert.deepEqual(restarted().takeRestartWork().work, [])
+})
+
+test('a turn taken up that ends normally lets a later cut be taken up again', async () => {
+  const { store, home, sessions } = await setup()
+  const get = getter(store)
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    claudeSessionId: 'c-1',
+  })
+  store.updateSession(session.id, { resume: 'sent' })
+  sessions.recordTurn(get(session.id), outcome({ ok: true, text: 'Done.' }))
+  assert.equal(get(session.id).last_turn, 'ok')
+  assert.equal(get(session.id).resume, '')
+  sessions.shutdown()
+  sessions.recordTurn(get(session.id), outcome())
+  assert.equal(get(session.id).resume, 'due')
+  assert.equal(get(session.id).resume_origin, 'owner')
+})
+
+test('a crash leaves running turns due, except one that was itself taken up', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'assistant-restart-')), 'db')
+  const before = new Store(path)
+  const running = before.createSession({ kind: 'assistant', cwd: '/home' })
+  const again = before.createSession({ kind: 'assistant', cwd: '/home' })
+  const idle = before.createSession({ kind: 'assistant', cwd: '/home' })
+  before.updateSession(running.id, { status: 'running' })
+  before.updateSession(again.id, { status: 'running', resume: 'sent' })
+  before.updateSession(idle.id, { last_turn: 'interrupted' })
+  before.close()
+
+  const after = new Store(path)
+  after.recoverFromRestart()
+  assert.deepEqual(
+    after.dueSessions().map(session => session.id),
+    [running.id],
+  )
+  assert.equal(after.getSession(again.id)?.last_turn, 'interrupted')
+  assert.equal(after.getSession(again.id)?.resume, '')
+  after.close()
+})
+
+test('the version that brings the taking up takes up the turns its own restart has just cut', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'assistant-restart-')), 'db')
+  const store = new Store(path)
+  const fresh = store.createSession({ kind: 'assistant', cwd: '/home' })
+  const old = store.createSession({ kind: 'assistant', cwd: '/home' })
+  const fine = store.createSession({ kind: 'assistant', cwd: '/home' })
+  store.updateSession(fresh.id, {
+    last_turn: 'interrupted',
+    last_activity_at: Date.now() - 60_000,
+  })
+  store.updateSession(old.id, {
+    last_turn: 'interrupted',
+    last_activity_at: Date.now() - 86_400_000,
+  })
+  store.updateSession(fine.id, { last_turn: 'ok' })
+  store.close()
+
+  // The database as the version before this one left it.
+  const db = new DatabaseSync(path)
+  const { user_version: version } = db.prepare('PRAGMA user_version').get() as {
+    user_version: number
+  }
+  db.exec(`ALTER TABLE sessions DROP COLUMN resume;
+    ALTER TABLE sessions DROP COLUMN resume_origin;
+    PRAGMA user_version = ${String(version - 1)};`)
+  db.close()
+
+  const upgraded = new Store(path)
+  assert.deepEqual(
+    upgraded.dueSessions().map(session => session.id),
+    [fresh.id],
+  )
+  upgraded.close()
+})
+
+test('the restart work: turns cut short, then the deploy outcome, then the inputs kept on disk', async () => {
+  const { store, home, sessions, restarted, transport } = await setup()
+  const get = getter(store)
+  const deployer = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    claudeSessionId: 'c-1',
+  })
+  const task = store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    taskId: 'task-1',
+    claudeSessionId: 'c-2',
+  })
+  const blank = store.createSession({ kind: 'assistant', cwd: home.dir })
+  const waiting = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 9,
+  })
+  store.upsertTask({
+    realm: 'main',
+    id: 'task-1',
+    identifier: 'A-1',
+    title: 'Task',
+    url: 'https://linear.app/x/issue/A-1',
+    description: '',
+    state_type: 'started',
+    team_id: 'team',
+    due_date: null,
+    linear_project_id: null,
+    updated_at: '2026-12-08T10:00:00.000Z',
+  })
+
+  sessions.noteDeployStarted(deployer.id)
+  sessions.beginStop()
+  // The deploy tool returns as the gateway begins to stop: the session still hears the outcome.
+  sessions.noteDeployFinished(deployer.id)
+  sessions.dispatch(get(waiting.id), { text: 'hello', origin: 'owner' })
+  sessions.dispatch(get(waiting.id), { text: 'and this', origin: 'owner' })
+  assert.equal(
+    transport.sent.filter(
+      message => message.markdown === `_${t('restart.deferred')}_`,
+    ).length,
+    1,
+    'the owner hears once that the messages wait for the restart',
+  )
+  assert.equal(get(waiting.id).last_request, 'and this')
+  sessions.shutdown()
+  for (const id of [deployer.id, task.id, blank.id])
+    sessions.recordTurn(
+      get(id),
+      outcome({
+        inputs: [{ text: 'x', origin: id === task.id ? 'scheduler' : 'owner' }],
+      }),
+    )
+
+  const next = restarted()
+  const { work, deployReported } = next.takeRestartWork(
+    'the update was applied: `aaaaaaa` → `bbbbbbb`.',
+  )
+  assert.equal(deployReported, true)
+  assert.deepEqual(
+    work.map(entry => [entry.sessionId, entry.input.origin]),
+    [
+      [deployer.id, 'owner'],
+      [task.id, 'scheduler'],
+      [waiting.id, 'owner'],
+      [waiting.id, 'owner'],
+    ],
+    'a session without a conversation has nothing to take up',
+  )
+  const [deploy, run, hello] = work
+  assert.match(
+    deploy?.input.text ?? '',
+    /cut your previous turn short[\s\S]*Outcome: the update was applied/,
+    'the deploy outcome joins the request to go on, in one input',
+  )
+  assert.equal(run?.input.continued, true)
+  assert.equal(
+    store.getTask('main', 'task-1')?.running,
+    1,
+    'the tracker does not start the run of the task anew',
+  )
+  assert.deepEqual(hello?.input, { text: 'hello', origin: 'owner' })
+  assert.equal(get(blank.id).resume, '')
+  assert.equal(
+    get(waiting.id).last_request,
+    'and this',
+    'the request to go on is not taken for the words of the owner',
+  )
+  assert.deepEqual(next.takeRestartWork().work, [], 'the disk queue is taken')
+})
+
+test('a deploy whose session finished its turn hears the outcome on its own', async () => {
+  const { store, home, sessions, restarted } = await setup()
+  const asked = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    claudeSessionId: 'c-1',
+  })
+  sessions.noteDeployStarted(asked.id)
+  sessions.beginStop()
+  sessions.noteDeployFinished(asked.id)
+  sessions.shutdown()
+
+  const dispatched: { session: SessionRow; input: TurnInput }[] = []
+  const next = restarted()
+  next.dispatch = (session, input) => {
+    dispatched.push({ session, input })
+  }
+  assert.equal(next.resumeAfterRestart('the update was applied'), true)
+  assert.deepEqual(
+    dispatched.map(entry => entry.session.id),
+    [asked.id],
+  )
+  assert.match(dispatched[0]?.input.text ?? '', /Outcome: the update was/)
+  assert.doesNotMatch(dispatched[0]?.input.text ?? '', /previous turn/)
+
+  dispatched.length = 0
+  assert.equal(
+    restarted().resumeAfterRestart(),
+    false,
+    'a plain restart reports no deploy',
+  )
+})
+
+test('a deploy that ends while the gateway runs on is forgotten', async () => {
+  const { store, home, sessions } = await setup()
+  const asked = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+  })
+  sessions.noteDeployStarted(asked.id)
+  sessions.noteDeployFinished(asked.id)
+  assert.equal(store.kvGet('deploy:origin'), undefined)
+})
+
+test('a stopping gateway with no turn in progress stops at once', async () => {
+  const { sessions } = await setup()
+  sessions.beginStop()
+  assert.equal(sessions.isStopping, true)
+  assert.deepEqual(sessions.busySessions(), [])
+  assert.equal(await sessions.waitForTurns(60_000), true)
+  await sessions.waitForProcesses(60_000)
+})

@@ -21,6 +21,11 @@ export interface TurnInput {
   origin: TurnOrigin
   /** For the gateway event about a finished turn of a child session: which session and turn. */
   about?: { session: string; turnEndedAt: number }
+  /**
+   * The gateway's request to take up a turn a restart cut short. It answers the party of that
+   * turn, the owner too, but it is not the owner's words.
+   */
+  continued?: boolean
 }
 
 export interface TurnOutcome {

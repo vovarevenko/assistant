@@ -60,6 +60,7 @@ const EnvSchema = z.object({
 
   SESSION_TTL_DAYS: positiveInt(7),
   SESSION_KEEPALIVE_SECONDS: z.coerce.number().int().min(0).default(120),
+  SESSION_DRAIN_SECONDS: z.coerce.number().int().min(0).default(600),
 
   LIMIT_BACKGROUND_PAUSE_PERCENT: percent(85),
   LIMIT_IDLE_CEILING_PERCENT: percent(95),
@@ -192,7 +193,12 @@ export interface Config {
     gitName?: string
     gitEmail?: string
   }
-  sessions: { ttlDays: number; keepAliveSeconds: number }
+  sessions: {
+    ttlDays: number
+    keepAliveSeconds: number
+    /** How long a stopping gateway waits for the running turns to end before it cuts them. */
+    drainSeconds: number
+  }
   limits: {
     backgroundPausePercent: number
     idleCeilingPercent: number
@@ -417,6 +423,7 @@ export function parseConfig(
     sessions: {
       ttlDays: e.SESSION_TTL_DAYS,
       keepAliveSeconds: e.SESSION_KEEPALIVE_SECONDS,
+      drainSeconds: e.SESSION_DRAIN_SECONDS,
     },
     limits: {
       backgroundPausePercent: e.LIMIT_BACKGROUND_PAUSE_PERCENT,

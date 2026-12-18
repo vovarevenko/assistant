@@ -18,8 +18,11 @@ ExecStartPre=/opt/assistant/scripts/preflight.sh
 ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/assistant/src/main.ts
 Restart=always
 RestartSec=5
-TimeoutStopSec=30
-# SIGTERM goes to the gateway, which stops its sessions; whatever is left is killed afterwards.
+# SIGTERM starts a graceful stop: the gateway lets running turns end for up to
+# SESSION_DRAIN_SECONDS (600 by default), then cuts them and exits. Keep this longer than that.
+TimeoutStopSec=11min
+# SIGTERM goes to the gateway alone, so the session processes keep running while it waits for
+# them; whatever is left after the gateway exits is killed.
 KillMode=mixed
 # Files in the workspace are shared with the executor user through the group.
 UMask=0002

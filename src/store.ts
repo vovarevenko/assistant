@@ -63,6 +63,14 @@ export interface SessionRow {
    * the run of this session is over.
    */
   task_run: string
+  /**
+   * Whether the gateway takes up a turn a restart cut short: `due` — at its next start, `sent` —
+   * it did, and the turn it started has not ended normally yet; empty otherwise. A turn it took
+   * up that a restart cuts again is left to the owner.
+   */
+  resume: string
+  /** Who caused the turn that is to be taken up: the continuation answers the same party. */
+  resume_origin: string
   created_at: number
   last_activity_at: number
 }
@@ -203,6 +211,15 @@ const MIGRATIONS: string[] = [
         AND tasks.last_run_at >= sessions.created_at), '')
     WHERE task_id IS NOT NULL AND last_turn != '';
   `,
+  // A turn a restart cut short is taken up at the next start. The version that brings this was
+  // started by a restart of a gateway that did not know it: a turn cut in the last minutes is due.
+  `
+  ALTER TABLE sessions ADD COLUMN resume TEXT NOT NULL DEFAULT '';
+  ALTER TABLE sessions ADD COLUMN resume_origin TEXT NOT NULL DEFAULT '';
+  UPDATE sessions SET resume = 'due'
+    WHERE status != 'deleted' AND last_turn = 'interrupted'
+      AND last_activity_at > CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 900000;
+  `,
 ]
 
 const SESSION_COLUMNS = new Set<keyof SessionRow>([
@@ -229,6 +246,8 @@ const SESSION_COLUMNS = new Set<keyof SessionRow>([
   'last_request',
   'handoff',
   'task_run',
+  'resume',
+  'resume_origin',
   'last_activity_at',
 ])
 
@@ -288,14 +307,24 @@ export class Store {
   }
 
   /**
-   * Records what a restart of the gateway cut short: a turn cannot survive it. Only the gateway
-   * calls this as it starts; a command run beside a running gateway shares the file.
+   * Records what a restart of the gateway cut short: a turn cannot survive it. Such a turn is due
+   * to be taken up, unless it was itself the one taken up after the previous restart. Only the
+   * gateway calls this as it starts; a command run beside a running gateway shares the file.
    */
   recoverFromRestart(): void {
     this.db.exec(
       `UPDATE sessions SET status = 'idle', last_turn = 'interrupted', turn_status = '', turn_note = '',
-         waiting_tasks = '' WHERE status = 'running';
+         waiting_tasks = '', resume = CASE resume WHEN 'sent' THEN '' ELSE 'due' END
+         WHERE status = 'running';
        UPDATE tasks SET running = 0;`,
+    )
+  }
+
+  /** Sessions whose turn a restart cut short and that the gateway is to take up, oldest first. */
+  dueSessions(): SessionRow[] {
+    return this.all<SessionRow>(
+      `SELECT * FROM sessions WHERE resume = 'due' AND status != 'deleted'
+       ORDER BY last_activity_at ASC, rowid ASC`,
     )
   }
 
