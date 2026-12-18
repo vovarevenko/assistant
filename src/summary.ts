@@ -35,8 +35,16 @@ const EVEN_PACE_POINTS = 5
  */
 export const QUESTION_TTL_HOURS = 12
 const CLOSED_STATES = new Set(['completed', 'canceled'])
-/** A task that makes the summary itself names its skill this way; the summary does not list it. */
-const SUMMARY_TASK = '`status`'
+/**
+ * A task that makes the summary itself names its skill or its command in backticks, as "the
+ * `status` skill" or "the result of `/status`"; the summary does not list it.
+ */
+const SUMMARY_TASK = /`\/?status`/
+
+/** Whether the description of a task asks for the status summary. */
+function asksSummary(task: TaskRow): boolean {
+  return SUMMARY_TASK.test(task.description)
+}
 
 /**
  * What `/status` hands to the assistant. The skill describes one full summary in one message;
@@ -144,7 +152,7 @@ export function makesSummary(session: SessionRow, tasks: TaskRow[]): boolean {
   const task = session.task_id
     ? tasks.find(row => row.id === session.task_id)
     : undefined
-  return task?.description.includes(SUMMARY_TASK) === true
+  return task !== undefined && asksSummary(task)
 }
 
 /**
@@ -289,9 +297,7 @@ function schedule(input: QuickSummaryInput): string[] {
   const runs = input.tasks
     .filter(
       task =>
-        isOpen(task) &&
-        task.id !== input.self?.task_id &&
-        !task.description.includes(SUMMARY_TASK),
+        isOpen(task) && task.id !== input.self?.task_id && !asksSummary(task),
     )
     .flatMap(task => {
       const { meta } = parseTask(task.description)

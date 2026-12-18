@@ -202,6 +202,10 @@ test('the schedule is split by days: today and tomorrow whole, then up to ten ru
       description:
         'Сделай сводку по скиллу `status`.\n\n```assistant\nrun: scheduled\nat: 2026-12-19 10:00\nrepeat: 1d\n```',
     }),
+    task('сводка командой', 'run: scheduled\nat: 2026-12-19 10:30', {
+      description:
+        'Присылай мне результат команды `/status` каждый день.\n\n```assistant\nrun: scheduled\nat: 2026-12-19 10:30\n```',
+    }),
     task('несрочная', 'run: idle'),
   ]
   assert.deepEqual(days(summary({ tasks })), [
