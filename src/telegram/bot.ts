@@ -26,15 +26,15 @@ const DOWNLOAD_LIMIT = 20 * 1024 * 1024
 const STRANGER_QUIET_MS = 10 * 60_000
 
 const COMMANDS = [
-  'deploy',
+  'status',
   'cleanup',
+  'deploy',
   'sessions',
   'new',
   'stop',
   'fork',
   'pin',
   'delete',
-  'status',
 ] as const
 
 /** Callback payload prefix of the project buttons of `/deploy`. */
