@@ -6,7 +6,7 @@ import { type SessionRow, Store, type TaskRow } from '../src/store.ts'
 import {
   quickSummary,
   type QuickSummaryInput,
-  statusRequest,
+  STATUS_REQUEST,
 } from '../src/summary.ts'
 
 const HOUR = 3_600_000
@@ -188,7 +188,7 @@ test('a question the owner has written after is answered, one they wrote within 
 
 const days = (text: string) => text.split('\n\n').slice(1)
 
-test('the schedule is split by days: today and tomorrow whole, then up to ten runs, a week ahead', () => {
+test('the schedule is one list by time: today and tomorrow whole, then up to ten runs, a week ahead', () => {
   const tasks = [
     scheduled('шестой', '2026-12-22 09:00'),
     scheduled('урок английского', '2026-12-19 08:30'),
@@ -209,10 +209,14 @@ test('the schedule is split by days: today and tomorrow whole, then up to ten ru
     task('несрочная', 'run: idle'),
   ]
   assert.deepEqual(days(summary({ tasks })), [
-    'Сегодня:\n• 🤖 19:00 — вечером\n• 🤖 23:30 — позже',
-    'Завтра:\n• 🤖 08:30 — урок английского',
-    'Воскресенье:\n• 🤖 10:00 — второй',
-    'Вторник:\n• 🤖 09:00 — шестой',
+    [
+      'Расписание:',
+      '• 🤖 сегодня (пт) 19:00 — вечером',
+      '• 🤖 сегодня (пт) 23:30 — позже',
+      '• 🤖 завтра (сб) 08:30 — урок английского',
+      '• 🤖 вс 10:00 — второй',
+      '• 🤖 вт 09:00 — шестой',
+    ].join('\n'),
   ])
 })
 
@@ -225,8 +229,8 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
   )
   const text = summary({ tasks: [...later, ...today] })
   assert.equal(text.match(/• /g)?.length, 10)
-  assert.ok(text.includes('Понедельник:\n• 🤖 10:00 — позже 0'))
-  assert.ok(text.includes('• 🤖 16:00 — позже 6'))
+  assert.ok(text.includes('• 🤖 пн 10:00 — позже 0'))
+  assert.ok(text.includes('• 🤖 пн 16:00 — позже 6'))
   assert.ok(!text.includes('позже 7'))
   const crowded = Array.from({ length: 12 }, (_, i) =>
     scheduled(
@@ -250,7 +254,7 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
       scheduled('на седьмой', '2026-12-25 10:00'),
     ],
   })
-  assert.ok(edge.includes('Четверг:\n• 🤖 10:00 — на шестой день'))
+  assert.ok(edge.includes('• 🤖 чт 10:00 — на шестой день'))
   assert.ok(!edge.includes('на седьмой'))
 })
 
@@ -267,42 +271,46 @@ test('a task the owner takes part in is marked with a finger at the owner, other
     ),
   ]
   assert.deepEqual(days(summary({ tasks })), [
-    'Завтра:\n• 🤖 08:00 — проверка почты\n• 🫵 09:00 — купить подарок\n• 🤖 10:00 — разбор',
+    [
+      'Расписание:',
+      '• 🤖 завтра (сб) 08:00 — проверка почты',
+      '• 🫵 завтра (сб) 09:00 — купить подарок',
+      '• 🤖 завтра (сб) 10:00 — разбор',
+    ].join('\n'),
   ])
 })
 
 /** The quick part of the owner's sample of the summary, word for word. */
 const SAMPLE_QUICK = [
   '18 декабря, пятница',
-  '91% лимита на 5 дней 🟢',
+  '90% лимита на 5 дней 🟢',
   '',
-  'Завтра:',
-  '• 🤖 08:30 — урок английского',
-  '',
-  'Воскресенье:',
-  '• 🤖 10:00 — Медиа: Сорокин',
-  '',
-  'Понедельник:',
-  '• 🤖 10:00 — Медиа: Иванов №17–18, Петров',
-  '• 🫵 11:00 — Медиа: обсудить инфраструктуру и шифрование',
-  '',
-  'Вторник:',
-  '• 🤖 10:00 — Медиа: Кинопоиск',
+  'Расписание:',
+  '• 🤖 сегодня (пт) 19:50 — Проверить календари по подписке',
+  '• 🫵 сегодня (пт) 21:00 — Купить подарок маме',
+  '• 🤖 завтра (сб) 08:30 — Урок английского',
+  '• 🤖 вс 10:00 — Медиа: Раевский',
+  '• 🤖 пн 10:00 — Медиа: Ефимов №17–18, Савельев',
+  '• 🫵 пн 11:00 — Медиа: обсудить инфраструктуру и шифрование',
 ].join('\n')
 
 test('the quick part matches the sample of the owner word for word', () => {
   const tasks = [
-    scheduled('Медиа: Кинопоиск', '2026-12-22 10:00'),
-    scheduled('Медиа: Иванов №17–18', '2026-12-21 10:00'),
+    scheduled('Медиа: Ефимов №17–18', '2026-12-21 10:00'),
     task(
       'Медиа: обсудить инфраструктуру и шифрование',
       'run: scheduled\nat: 2026-12-21 11:00\nreminder: yes',
     ),
-    scheduled('урок английского', '2026-12-19 08:30'),
-    scheduled('Медиа: Петров', '2026-12-21 10:00'),
-    scheduled('Медиа: Сорокин', '2026-12-20 10:00'),
+    scheduled('Урок английского', '2026-12-19 08:30'),
+    task(
+      'Купить подарок маме',
+      'run: scheduled\nat: 2026-12-18 21:00\nreminder: yes',
+    ),
+    scheduled('Медиа: Савельев', '2026-12-21 10:00'),
+    scheduled('Проверить календари по подписке', '2026-12-18 19:50'),
+    scheduled('Медиа: Раевский', '2026-12-20 10:00'),
   ]
-  assert.equal(summary({ limits: week(9, 140), tasks }), SAMPLE_QUICK)
+  assert.equal(summary({ limits: week(10, 140), tasks }), SAMPLE_QUICK)
 })
 
 test('runs of a day merge only with the same time, icon and prefix before a colon', () => {
@@ -321,15 +329,15 @@ test('runs of a day merge only with the same time, icon and prefix before a colo
   ]
   assert.deepEqual(days(summary({ tasks })), [
     [
-      'Понедельник:',
-      '• 🤖 10:00 — Медиа: Иванов, Петров',
-      '• 🫵 10:00 — Медиа: обсудить',
-      '• 🤖 10:00 — Англ: урок',
-      '• 🤖 10:00 — разбор',
-      '• 🤖 10:00 — разбор',
-      '• 🤖 10:30 — Медиа: Сорокин',
+      'Расписание:',
+      '• 🤖 пн 10:00 — Медиа: Иванов, Петров',
+      '• 🫵 пн 10:00 — Медиа: обсудить',
+      '• 🤖 пн 10:00 — Англ: урок',
+      '• 🤖 пн 10:00 — разбор',
+      '• 🤖 пн 10:00 — разбор',
+      '• 🤖 пн 10:30 — Медиа: Сорокин',
+      '• 🤖 вт 10:00 — Медиа: Кинопоиск',
     ].join('\n'),
-    'Вторник:\n• 🤖 10:00 — Медиа: Кинопоиск',
   ])
 })
 
@@ -345,7 +353,7 @@ test('the limit line is the second line, right after the date, and the blank lin
     [
       '18 декабря, пятница\n96% лимита на 5 дней 🟢',
       'Нужно от тебя:\n1. «Черновики»: выложить?',
-      'Завтра:\n• 🤖 08:30 — урок',
+      'Расписание:\n• 🤖 завтра (сб) 08:30 — урок',
     ].join('\n\n'),
   )
   assert.equal(
@@ -442,7 +450,7 @@ test('the work block leaves out the sessions that make a summary, the asking one
   const work = executor(store, 'blog · шапка')
   const self = sessionAsking(store, 'Сводка', '')
   const command = sessionAsking(store, '/status', '')
-  store.updateSession(command.id, { last_request: statusRequest() })
+  store.updateSession(command.id, { last_request: STATUS_REQUEST })
   for (const row of [self, command])
     store.updateSession(row.id, { turn_status: '' })
   const daily = task(
@@ -477,39 +485,54 @@ test('the work block leaves out the sessions that make a summary, the asking one
   )
 })
 
-test('a restart that waits is told in the work block: for how long and for which threads', () => {
+test('a restart that waits is an item of the work queue: after the turns it waits for, before the rest', () => {
   const store = new Store(':memory:')
   const young = executor(store, 'blog · шапка', 4)
   const old = executor(store, 'blog · подвал')
+  const deploy = executor(store, 'Выкладка ассистента', 7)
+  const waiting = executor(store, 'api · тесты', 8)
   const restart = {
     since: NOW - 3.5 * 60_000,
     limitMs: 10 * 60_000,
     awaited: [young, old],
     elsewhere: false,
   }
+  const states = new Map([
+    [young.id, { running: true, queued: false, since: NOW - 12 * 60_000 }],
+    [old.id, { running: true, queued: false, since: NOW - 20 * 60_000 }],
+    [
+      deploy.id,
+      { running: true, queued: false, since: NOW - 30 * 60_000, asking: true },
+    ],
+    [waiting.id, { running: false, queued: true }],
+  ])
   assert.equal(
     needs(
       summary({
-        sessions: [young],
+        sessions: [young, old, deploy, waiting],
         threadLink: link,
         restart,
-        work: () => ({ running: true, queued: false, since: NOW - 60_000 }),
+        work: session =>
+          states.get(session.id) ?? { running: false, queued: false },
       }),
     ),
     [
       'В работе:',
-      '⏳ Перезапуск ждёт 3 мин из 10, пока закончат: [blog · шапка](https://t.me/bot/4), «blog · подвал»',
-      '1. [blog · шапка](https://t.me/bot/4), 1 мин',
+      '1. «blog · подвал», 20 мин',
+      '2. [blog · шапка](https://t.me/bot/4), 12 мин',
+      '3. Перезапуск ассистента, ждёт 3 мин из 10',
+      '4. [Выкладка ассистента](https://t.me/bot/7), 30 мин, ждёт подтверждения',
+      '5. [api · тесты](https://t.me/bot/8), в очереди',
     ].join('\n'),
   )
   assert.equal(
     needs(summary({ restart: { ...restart, awaited: [], elsewhere: true } })),
-    'В работе:\n⏳ Перезапуск ждёт 3 мин из 10',
-    'the threads of other realms are not named',
+    'В работе:\n1. Перезапуск ассистента, ждёт 3 мин из 10',
+    'the turns of other realms are not named',
   )
   assert.equal(
     needs(summary({ restart: { ...restart, awaited: [] } })),
-    'В работе:\n⏳ Шлюз перезапускается',
+    'В работе:\n1. Перезапуск ассистента, начинается',
   )
 })
 

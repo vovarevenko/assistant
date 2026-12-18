@@ -48,12 +48,7 @@ import { folderPath, type ProjectCard } from '../projects.ts'
 import { quoteExcerpt, reactionInput } from '../reactions.ts'
 import type { Realm, Realms } from '../realms.ts'
 import type { SessionRow, Store } from '../store.ts'
-import {
-  quickSummary,
-  type RestartWait,
-  statusRequest,
-  threadName,
-} from '../summary.ts'
+import { quickSummary, type RestartWait, threadName } from '../summary.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
 import type {
@@ -1816,11 +1811,9 @@ export class Sessions {
       origin: input.origin,
     })
     const target = this.target(session)
-    // `/status` tells of the restart in the part the gateway sends itself.
     if (
       input.origin !== 'owner' ||
       input.continued ||
-      input.text === statusRequest() ||
       !target ||
       this.stopping ||
       this.toldDeferred.has(session.id)

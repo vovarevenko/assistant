@@ -12,8 +12,9 @@ import { wallClock, zonedToEpoch } from './time.ts'
 /**
  * The part of the status summary the gateway computes on its own, without a model: the date,
  * the questions sessions wait an answer to, the sessions at work and the restart that waits for
- * them, the next scheduled tasks and the line of the weekly limit. `/status` sends it at once,
- * and the `status` skill takes the same text through a tool, so that both tell the same numbers.
+ * them, the next scheduled tasks and the line of the weekly limit. The `status` skill takes it
+ * through a tool and builds the one message of the summary around it: it adds what the owner
+ * has to do from other sources, the calendar events to the schedule and the rest at the end.
  */
 
 const MINUTE = 60_000
@@ -47,21 +48,11 @@ function asksSummary(task: TaskRow): boolean {
 }
 
 /**
- * What `/status` hands to the assistant. The skill describes one full summary in one message;
- * the split into two messages is a trait of this command alone and lives only here: the
- * gateway sends the part it computes itself at the same moment, and the assistant answers with
- * the rest. The owner's text for an empty rest comes from the texts, so the request is built
- * on demand.
+ * What `/status` hands to the assistant: the whole summary, in one message, is the skill's. A
+ * session whose last request is this one makes a summary (see `makesSummary`).
  */
-export function statusRequest(): string {
-  return [
-    'The owner sent the /status command. Make the summary by the `status` skill, with these changes.',
-    'The gateway has already sent its part in a separate message: the date with the limit line, the questions of sessions, the sessions at work and the schedule. Do not call `status_summary` and leave all of that out of your answer.',
-    'Answer with one message of only the part that needs you: the block of what the owner has to do, with the items from mail only (numbered from 1; the questions of sessions are not yours), then the GitHub block, the mail block and the calendar blocks.',
-    'Leave out the empty blocks. If all of them are empty, answer with only this sentence, as it is: ' +
-      `"${t('status.nothingNew')}"`,
-  ].join(' ')
-}
+export const STATUS_REQUEST =
+  'The owner sent the /status command. Make the summary by the `status` skill.'
 
 /** A graceful stop under way: when it began, how long it waits at most, and for which sessions. */
 export interface RestartWait {
@@ -109,11 +100,8 @@ const minutesBetween = (from: number, to: number) =>
 const numbered = (items: string[]) =>
   items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
 
-/** Items of a schedule day: a bullet each, not a numbered list, so that times lead the eye. */
+/** Items of the schedule: a bullet each, not a numbered list, so that times lead the eye. */
 const bulleted = (items: string[]) => items.map(item => `• ${item}`).join('\n')
-
-const capitalize = (text: string) =>
-  text.charAt(0).toLocaleUpperCase() + text.slice(1)
 
 const pad = (value: number) => String(value).padStart(2, '0')
 
@@ -148,7 +136,7 @@ export function threadName(
  * `status` skill. Its turn is the summary being made, not work to report in it.
  */
 export function makesSummary(session: SessionRow, tasks: TaskRow[]): boolean {
-  if (session.last_request === statusRequest()) return true
+  if (session.last_request === STATUS_REQUEST) return true
   const task = session.task_id
     ? tasks.find(row => row.id === session.task_id)
     : undefined
@@ -185,72 +173,76 @@ function questions(input: QuickSummaryInput): string[] {
 }
 
 /**
- * Sessions at work: the running ones with how long their turn has gone on, then the executors
- * that wait for a free slot. Sessions that make a summary are left out, the one asking included.
+ * The item of a restart that waits: how long it has waited and its limit. Undefined when no
+ * restart waits.
+ */
+function restartItem(
+  input: Pick<QuickSummaryInput, 'now' | 'restart'>,
+): string | undefined {
+  const { restart } = input
+  if (!restart) return undefined
+  if (restart.awaited.length === 0 && !restart.elsewhere)
+    return t('summary.restartSoon')
+  return t('summary.restart', {
+    minutes: minutesBetween(restart.since, input.now),
+    limit: Math.ceil(restart.limitMs / MINUTE),
+  })
+}
+
+/**
+ * Sessions at work, as a queue: the running turns the restart waits for, the restart, the other
+ * running turns (those that wait for the owner's confirmation among them), then the executors
+ * that wait for a free slot. Running turns go by how long they have gone on. Sessions that make
+ * a summary are left out, the one asking included.
  */
 function working(input: QuickSummaryInput): string[] {
   const { work } = input
-  if (!work) return []
-  const states = input.sessions
-    .filter(
-      session =>
-        session.id !== input.self?.id && !makesSummary(session, input.tasks),
-    )
-    .map(session => ({ session, state: work(session) }))
+  const restart = restartItem(input)
+  const awaited = new Set(input.restart?.awaited.map(session => session.id))
+  const states = work
+    ? input.sessions
+        .filter(
+          session =>
+            session.id !== input.self?.id &&
+            !makesSummary(session, input.tasks),
+        )
+        .map(session => ({ session, state: work(session) }))
+    : []
   const running = states
     .filter(({ state }) => state.running)
     .toSorted(
       (a, b) => (a.state.since ?? Infinity) - (b.state.since ?? Infinity),
     )
-    .map(({ session, state }) => {
-      const parts = [threadName(session, input)]
-      if (state.since !== undefined)
-        parts.push(
-          t('summary.minutes', {
-            minutes: minutesBetween(state.since, input.now),
-          }),
-        )
-      if (state.asking) parts.push(t('summary.asking'))
-      return parts.join(', ')
-    })
+  const line = ({ session, state }: (typeof running)[number]) => {
+    const parts = [threadName(session, input)]
+    if (state.since !== undefined)
+      parts.push(
+        t('summary.minutes', {
+          minutes: minutesBetween(state.since, input.now),
+        }),
+      )
+    if (state.asking) parts.push(t('summary.asking'))
+    return parts.join(', ')
+  }
   const queued = states
     .filter(({ state }) => !state.running && state.queued)
     .map(
       ({ session }) => `${threadName(session, input)}, ${t('summary.queued')}`,
     )
-  return [...running, ...queued]
-}
-
-/**
- * The line of a restart that waits: how long it has waited, its limit, and the threads it waits
- * for. Empty when no restart waits.
- */
-export function restartLine(
-  input: Pick<QuickSummaryInput, 'now' | 'restart' | 'threadLink'>,
-): string {
-  const { restart } = input
-  if (!restart) return ''
-  const minutes = minutesBetween(restart.since, input.now)
-  const limit = Math.ceil(restart.limitMs / MINUTE)
-  if (restart.awaited.length === 0)
-    return `⏳ ${
-      restart.elsewhere
-        ? t('summary.restartElsewhere', { minutes, limit })
-        : t('summary.restartSoon')
-    }`
-  return `⏳ ${t('summary.restart', {
-    minutes,
-    limit,
-    threads: restart.awaited
-      .map(session => threadName(session, input))
-      .join(', '),
-  })}`
+  return [
+    ...running.filter(({ session }) => awaited.has(session.id)).map(line),
+    ...(restart ? [restart] : []),
+    ...running.filter(({ session }) => !awaited.has(session.id)).map(line),
+    ...queued,
+  ]
 }
 
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
 
 interface Run {
   at: number
+  /** The day of the run as the schedule names it: "today (fri)", "tomorrow (sat)", "sun". */
+  day: string
   title: string
   reminder: boolean | undefined
 }
@@ -259,14 +251,14 @@ interface Run {
 const PREFIXED = /^([^:]+):\s+(.+)$/
 
 /**
- * The lines of one day. Runs at the same time, with the same icon and the same prefix before a
- * colon make one line: "🤖 10:00 — Media: Smith, Jones".
+ * The lines of the schedule. Runs of one day at the same time, with the same icon and the same
+ * prefix before a colon make one line: "🤖 mon 10:00 — Media: Smith, Jones".
  */
 function merged(runs: Run[], timezone: string): string[] {
   const lines: { start: string; prefix?: string; rests: string[] }[] = []
-  for (const { at, title, reminder } of runs) {
+  for (const { at, day, title, reminder } of runs) {
     const w = wallClock(at, timezone)
-    const start = `${reminder ? REMINDER : AUTORUN} ${pad(w.hour)}:${pad(w.minute)} — `
+    const start = `${reminder ? REMINDER : AUTORUN} ${day} ${pad(w.hour)}:${pad(w.minute)} — `
     const [, prefix, rest] = PREFIXED.exec(title) ?? []
     const same =
       prefix && rest
@@ -282,11 +274,14 @@ function merged(runs: Run[], timezone: string): string[] {
   )
 }
 
-/** Scheduled runs in the next days: those of today and tomorrow, then more up to `SCHEDULE_SIZE`. */
+/**
+ * Scheduled runs in the next days, one list by time: those of today and tomorrow, then more up
+ * to `SCHEDULE_SIZE`.
+ */
 function schedule(input: QuickSummaryInput): string[] {
   const { now, timezone, language } = input
   const weekday = new Intl.DateTimeFormat(language, {
-    weekday: 'long',
+    weekday: 'short',
     timeZone: timezone,
   })
   const dayNumber = (epoch: number) => {
@@ -294,6 +289,12 @@ function schedule(input: QuickSummaryInput): string[] {
     return Math.floor(Date.UTC(w.year, w.month - 1, w.day) / DAY)
   }
   const today = dayNumber(now)
+  const dayName = (at: number, ahead: number) => {
+    const short = weekday.format(at)
+    if (ahead === 0) return t('summary.today', { weekday: short })
+    if (ahead === 1) return t('summary.tomorrow', { weekday: short })
+    return short
+  }
   const runs = input.tasks
     .filter(
       task =>
@@ -308,7 +309,15 @@ function schedule(input: QuickSummaryInput): string[] {
       if (at === undefined || at < now) return []
       const ahead = dayNumber(at) - today
       if (ahead > SCHEDULE_DAYS) return []
-      return [{ at, ahead, title: task.title, reminder: meta.reminder }]
+      return [
+        {
+          at,
+          ahead,
+          day: dayName(at, ahead),
+          title: task.title,
+          reminder: meta.reminder,
+        },
+      ]
     })
     .toSorted((a, b) => a.at - b.at)
   // Today and tomorrow are listed whole; the later days only fill what is left of the size.
@@ -318,17 +327,7 @@ function schedule(input: QuickSummaryInput): string[] {
     ...near,
     ...later.slice(0, Math.max(0, SCHEDULE_SIZE - near.length)),
   ]
-  const days = Map.groupBy(chosen, run => run.ahead)
-  return [...days.entries()].map(([ahead, items]) => {
-    const first = items[0]
-    const title =
-      ahead === 0
-        ? t('summary.today')
-        : ahead === 1
-          ? t('summary.tomorrow')
-          : `${capitalize(first ? weekday.format(first.at) : '')}:`
-    return `${title}\n${bulleted(merged(items, timezone))}`
-  })
+  return merged(chosen, timezone)
 }
 
 /**
@@ -387,17 +386,13 @@ export function limitLine(input: QuickSummaryInput): string {
 export function quickSummary(input: QuickSummaryInput): string {
   const asked = questions(input)
   const active = working(input)
-  const restart = restartLine(input)
   const planned = schedule(input)
   const limit = limitLine(input)
   const head = [dateLine(input.now, input.timezone, input.language), limit]
-  const work = [restart, active.length > 0 ? numbered(active) : ''].filter(
-    Boolean,
-  )
   const blocks = [
     asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
-    work.length > 0 ? `${t('summary.working')}\n${work.join('\n')}` : '',
-    ...planned,
+    active.length > 0 ? `${t('summary.working')}\n${numbered(active)}` : '',
+    planned.length > 0 ? `${t('summary.schedule')}\n${bulleted(planned)}` : '',
   ].filter(Boolean)
   return [head.filter(Boolean).join('\n'), ...blocks].join('\n\n')
 }

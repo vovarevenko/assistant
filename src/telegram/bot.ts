@@ -13,7 +13,7 @@ import type { Realms } from '../realms.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
-import { statusRequest } from '../summary.ts'
+import { STATUS_REQUEST } from '../summary.ts'
 import { t } from '../texts.ts'
 import type { ChatTarget } from '../transport.ts'
 import { describeStranger, senderId } from './access.ts'
@@ -511,18 +511,16 @@ export function attachHandlers(
     await sessions.receive({ ...message, text: CLEANUP_REQUEST })
     return undefined
   })
-  // Two answers: the assistant starts on mail and GitHub at once, while the gateway sends what it
-  // knows itself. Started first, the turn of the assistant decides how the session ends.
+  // One answer: the assistant makes the whole summary by its skill, the gateway's part included.
   bot.command('status', async ctx => {
     const message = ref(ctx)
     if (!message) return undefined
-    const quick = sessions.quickSummary({ chatId: message.chatId })
     const current = sessions.sessionOf(message)
     if (current && current.kind !== 'assistant') {
-      return answer(ctx, `${quick}\n\n${t('status.notAssistant')}`)
+      return answer(ctx, t('status.notAssistant'))
     }
-    await sessions.receive({ ...message, text: statusRequest() })
-    return answer(ctx, quick)
+    await sessions.receive({ ...message, text: STATUS_REQUEST })
+    return undefined
   })
 
   // Polling handles updates one by one, so a deploy waiting for its confirmation button

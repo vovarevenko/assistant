@@ -10,7 +10,7 @@ import { Limits } from '../src/limits.ts'
 import { createRealm, Realms } from '../src/realms.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
-import { statusRequest } from '../src/summary.ts'
+import { STATUS_REQUEST } from '../src/summary.ts'
 import {
   attachHandlers,
   CLEANUP_REQUEST,
@@ -293,7 +293,7 @@ test('/cleanup reaches the assistant rephrased, and is refused in a project thre
   assert.equal(transport.sent.at(-1)?.markdown, t('cleanup.notAssistant'))
 })
 
-test('/status answers what the gateway knows and starts the assistant on the rest', async () => {
+test('/status starts the assistant on the whole summary, and is refused in a project thread', async () => {
   const { bot, store, transport, received } = await receivingBot()
   store.createSession({
     kind: 'executor',
@@ -303,42 +303,22 @@ test('/status answers what the gateway knows and starts the assistant on the res
     threadId: 9,
     title: 'blog · header',
   })
-  const asking = store.createSession({
-    kind: 'executor',
-    project: 'blog',
-    cwd: '/w/blog',
-    chatId: PRIMARY_ID,
-    threadId: 10,
-    title: 'blog · footer',
-  })
-  store.updateSession(asking.id, {
-    turn_status: 'question',
-    turn_note: 'which footer?',
-  })
+  const sentBefore = transport.sent.length
 
   await bot.handleUpdate(command('/status'))
-  assert.deepEqual(received, [statusRequest()])
-  const request = statusRequest()
-  assert.ok(!request.startsWith('/'))
-  assert.ok(request.includes('`status` skill'), 'it names the skill')
-  assert.ok(request.includes('`status_summary`'), 'it forbids the gateway part')
-  assert.ok(
-    request.includes(t('status.nothingNew')),
-    'it gives the sentence for an empty rest',
-  )
-  const quick = transport.sent.at(-1)?.markdown ?? ''
-  assert.ok(quick.includes(t('summary.needs')))
-  assert.ok(
-    quick.includes('[blog · footer](https://t.me/test_bot/10): which footer?'),
-    'the question comes as a link to the thread',
+  assert.deepEqual(received, [STATUS_REQUEST])
+  assert.ok(!STATUS_REQUEST.startsWith('/'))
+  assert.ok(STATUS_REQUEST.includes('`status` skill'), 'it names the skill')
+  assert.equal(
+    transport.sent.length,
+    sentBefore,
+    'the gateway sends no part of its own: the summary is one message',
   )
 
-  // A project thread has no assistant to look at mail: the quick part comes with a pointer.
+  // A project thread has no assistant to make the summary: only a pointer comes.
   await bot.handleUpdate(command('/status', 9))
   assert.equal(received.length, 1)
-  const answer = transport.sent.at(-1)?.markdown ?? ''
-  assert.ok(answer.includes('which footer?'))
-  assert.ok(answer.endsWith(t('status.notAssistant')))
+  assert.equal(transport.sent.at(-1)?.markdown, t('status.notAssistant'))
 })
 
 /** The primary account forwards a message that has the given origin. */
