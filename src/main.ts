@@ -18,6 +18,7 @@ import { Sessions } from './sessions/service.ts'
 import { Store } from './store.ts'
 import { attachHandlers, createBot, runBot } from './telegram/bot.ts'
 import { TelegramTransport } from './telegram/transport.ts'
+import { sweepTemp } from './temp.ts'
 import { selectLanguage, t } from './texts.ts'
 import { toolServers } from './tools.ts'
 import { Trackers } from './trackers.ts'
@@ -197,6 +198,7 @@ async function main(): Promise<void> {
     sessions,
     homes,
     trackers,
+    sweepTemp: () => sweepTemp(configs),
   })
 
   // Local programs leave plain text for the threads of sessions in the outbox of their realm.

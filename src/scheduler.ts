@@ -15,6 +15,8 @@ export interface SchedulerDeps {
   homes: Home[]
   /** The task trackers of the realms; a realm whose application is not installed yet is left out. */
   trackers: Pick<Trackers, 'tick'>
+  /** Removes the old files of the temporary folders of the realms. */
+  sweepTemp: () => Promise<unknown>
 }
 
 /** A periodic job whose failure is logged and does not stop the following runs. */
@@ -28,14 +30,17 @@ function guarded(name: string, job: () => Promise<unknown>): () => void {
 
 /**
  * The gateway's clock. Three periodic jobs: start due tasks, commit and push the home
- * repositories, delete expired sessions. Returns a function that stops them.
+ * repositories, delete expired sessions and the old files of the temporary folders. Returns a function that stops them.
  */
 export function startScheduler(deps: SchedulerDeps): () => void {
   const tick = guarded('task tick', () => deps.trackers.tick())
   const sync = guarded('home sync', () =>
     Promise.all(deps.homes.map(home => home.sync())),
   )
-  const sweep = guarded('session sweep', () => deps.sessions.sweepExpired())
+  const sweep = guarded('session sweep', async () => {
+    await deps.sessions.sweepExpired()
+    await deps.sweepTemp()
+  })
 
   const timers = [
     setInterval(tick, TASK_TICK_MS),
