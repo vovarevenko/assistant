@@ -319,6 +319,42 @@ test('the work block leaves out the sessions that make a summary, the asking one
   )
 })
 
+test('a restart that waits is told in the work block: for how long and for which threads', () => {
+  const store = new Store(':memory:')
+  const young = executor(store, 'blog · шапка', 4)
+  const old = executor(store, 'blog · подвал')
+  const restart = {
+    since: NOW - 3.5 * 60_000,
+    limitMs: 10 * 60_000,
+    awaited: [young, old],
+    elsewhere: false,
+  }
+  assert.equal(
+    needs(
+      summary({
+        sessions: [young],
+        threadLink: link,
+        restart,
+        work: () => ({ running: true, queued: false, since: NOW - 60_000 }),
+      }),
+    ),
+    [
+      'В работе:',
+      '⏳ Перезапуск ждёт 3 мин из 10, пока закончат: [blog · шапка](https://t.me/bot/4), «blog · подвал»',
+      '1. [blog · шапка](https://t.me/bot/4), 1 мин',
+    ].join('\n'),
+  )
+  assert.equal(
+    needs(summary({ restart: { ...restart, awaited: [], elsewhere: true } })),
+    'В работе:\n⏳ Перезапуск ждёт 3 мин из 10',
+    'the threads of other realms are not named',
+  )
+  assert.equal(
+    needs(summary({ restart: { ...restart, awaited: [] } })),
+    'В работе:\n⏳ Шлюз перезапускается',
+  )
+})
+
 test('the work block is left out when no executor runs or waits', () => {
   const store = new Store(':memory:')
   const idle = executor(store, 'api · простой')

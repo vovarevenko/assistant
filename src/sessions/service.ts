@@ -48,7 +48,12 @@ import { folderPath, type ProjectCard } from '../projects.ts'
 import { quoteExcerpt, reactionInput } from '../reactions.ts'
 import type { Realm, Realms } from '../realms.ts'
 import type { SessionRow, Store } from '../store.ts'
-import { quickSummary } from '../summary.ts'
+import {
+  quickSummary,
+  type RestartWait,
+  STATUS_REQUEST,
+  threadName,
+} from '../summary.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
 import type {
@@ -220,6 +225,12 @@ const deployKey = (realm: string) =>
 
 /** Inputs a stopping gateway did not start a turn for: they wait on disk for the next start. */
 const DEFERRED_KEY = 'deferred'
+/**
+ * A deploy a turn waited for that ended this long before the stop began, or later, is the one
+ * that stops the gateway: the deploy script sends the signal and exits at once.
+ */
+const DEPLOY_GRACE_MS = 10_000
+const MINUTE_MS = 60_000
 
 /** An input handed to a session; kept on disk while it waits for a restart. */
 export interface PendingInput {
@@ -294,6 +305,10 @@ export class Sessions {
    * starts; inputs for one wait on disk for the next start.
    */
   private draining = false
+  /** When the graceful stop began. */
+  private stopBegan: number | undefined
+  /** When the last deploy a turn of the session waited for ended, by session. */
+  private readonly deployEnded = new Map<string, number>()
   /** Sessions whose thread heard during this stop that their message waits for the restart. */
   private readonly toldDeferred = new Set<string>()
   private readonly retried = new Set<string>()
@@ -531,20 +546,16 @@ export class Sessions {
       this.store.updateSession(session.id, {
         last_request: clip(input.text, REQUEST_LIMIT),
       })
-    const live = this.live.get(session.id)
-    // A stopping gateway lets a running turn take what joins it, and starts no turn of its own.
-    if (
-      live &&
-      !live.isClosed &&
-      !this.stopping &&
-      (!this.draining || live.busy)
-    ) {
-      live.push(input)
-      this.markRunning(session.id)
-      return
-    }
+    // A stopping gateway starts no turn and lets no running one grow: what comes waits for the
+    // next start, so the restart waits only for the work it found.
     if (this.draining || this.stopping) {
       this.defer(session, input)
+      return
+    }
+    const live = this.live.get(session.id)
+    if (live && !live.isClosed) {
+      live.push(input)
+      this.markRunning(session.id)
       return
     }
     // The owner's own message is never queued behind background work; the gateway taking up the
@@ -1619,6 +1630,7 @@ export class Sessions {
     this.reports.delete(session.id)
     this.statuses.delete(session.id)
     this.asking.delete(session.id)
+    this.deployEnded.delete(session.id)
     this.store.kvDelete(forkKey(session.id))
     this.store.kvDelete(answerKey(session.id))
     this.store.kvDelete(lostKey(session.id))
@@ -1667,8 +1679,12 @@ export class Sessions {
     if (session) this.store.kvSet(deployKey(session.realm), sessionId)
   }
 
-  /** The deploy that `sessionId` asked for ended without restarting the gateway. */
-  noteDeployFinished(sessionId: string): void {
+  /**
+   * The deploy that `sessionId` asked for ended. `inTurn`: a turn of the session waited for it,
+   * as a tool call does.
+   */
+  noteDeployFinished(sessionId: string, inTurn = false): void {
+    if (inTurn) this.deployEnded.set(sessionId, Date.now())
     // A deploy that ends as the gateway begins to stop is the one that stops it: the session
     // hears how it ended after the start.
     if (this.draining || this.stopping) return
@@ -1699,6 +1715,14 @@ export class Sessions {
   beginStop(): void {
     if (this.draining || this.stopping) return
     this.draining = true
+    this.stopBegan = Date.now()
+    // The deploy script signals the gateway and exits at once: its end may be heard first.
+    for (const sessionId of this.restartingDeploys()) {
+      const session = this.store.getSession(sessionId)
+      const key = session ? deployKey(session.realm) : undefined
+      if (key && this.store.kvGet<string>(key) === undefined)
+        this.store.kvSet(key, sessionId)
+    }
     for (const { sessionId, input } of this.waiting.splice(0)) {
       const session = this.store.getSession(sessionId)
       if (session) this.defer(session, input)
@@ -1711,13 +1735,51 @@ export class Sessions {
     return [...this.live].filter(([, live]) => live.busy).map(([id]) => id)
   }
 
+  /** Sessions whose turn waited for a deploy that ended just before the stop began, or since. */
+  private restartingDeploys(): string[] {
+    if (this.stopBegan === undefined) return []
+    const since = this.stopBegan - DEPLOY_GRACE_MS
+    return [...this.deployEnded]
+      .filter(([, at]) => at >= since)
+      .map(([id]) => id)
+  }
+
   /**
-   * Waits until no turn is in progress, for at most `timeoutMs`. Returns whether every turn
-   * ended in time.
+   * The turns a graceful stop waits for: the ones at work. A turn that waits for the owner's
+   * confirmation, or one whose deploy stops the gateway, would only hold the restart: it is cut
+   * at the stop and taken up after the start, the deploy outcome with it.
+   */
+  awaitedTurns(): string[] {
+    const restarting = new Set(this.restartingDeploys())
+    return this.busySessions().filter(
+      id => !this.asking.has(id) && !restarting.has(id),
+    )
+  }
+
+  /** The restart that waits for turns, as a realm sees it; undefined while none waits. */
+  restartWait(realm: string): RestartWait | undefined {
+    if (!this.draining || this.stopping || this.stopBegan === undefined)
+      return undefined
+    const awaited = this.awaitedTurns().flatMap(id => {
+      const row = this.store.getSession(id)
+      return row ? [row] : []
+    })
+    const here = awaited.filter(row => row.realm === realm)
+    return {
+      since: this.stopBegan,
+      limitMs: this.config.sessions.drainSeconds * 1000,
+      awaited: here,
+      elsewhere: here.length < awaited.length,
+    }
+  }
+
+  /**
+   * Waits until no awaited turn is in progress (see `awaitedTurns`), for at most `timeoutMs`.
+   * Returns whether they all ended in time.
    */
   async waitForTurns(timeoutMs: number, pollMs = 1_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
-    while (this.busySessions().length > 0) {
+    while (this.awaitedTurns().length > 0) {
       if (Date.now() >= deadline) return false
       // oxlint-disable-next-line no-await-in-loop -- polls until the turns end or the time is up
       await new Promise(resolve => setTimeout(resolve, pollMs))
@@ -1743,16 +1805,40 @@ export class Sessions {
       origin: input.origin,
     })
     const target = this.target(session)
+    // `/status` tells of the restart in the part the gateway sends itself.
     if (
       input.origin !== 'owner' ||
       input.continued ||
+      input.text === STATUS_REQUEST ||
       !target ||
       this.stopping ||
       this.toldDeferred.has(session.id)
     )
       return
     this.toldDeferred.add(session.id)
-    void this.send(target, `_${t('restart.deferred')}_`, { silent: true })
+    void this.send(target, `_${this.deferredNotice(session)}_`, {
+      silent: true,
+    })
+  }
+
+  /** What the owner hears when their message waits for the restart: what the restart waits for. */
+  private deferredNotice(session: SessionRow): string {
+    const wait = this.restartWait(session.realm)
+    if (!wait || (wait.awaited.length === 0 && !wait.elsewhere))
+      return t('restart.deferredSoon')
+    const minutes = Math.max(
+      1,
+      Math.ceil((wait.since + wait.limitMs - Date.now()) / MINUTE_MS),
+    )
+    if (wait.awaited.length === 0)
+      return t('restart.deferredElsewhere', { minutes })
+    const threadLink = (threadId: number) => this.transport.threadLink(threadId)
+    return t('restart.deferred', {
+      minutes,
+      threads: wait.awaited
+        .map(row => threadName(row, { threadLink }))
+        .join(', '),
+    })
   }
 
   /**
@@ -2127,6 +2213,7 @@ export class Sessions {
         since: this.turnStarted.get(session.id),
         asking: this.asking.has(session.id),
       }),
+      restart: this.restartWait(realm.key),
     })
   }
 

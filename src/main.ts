@@ -215,9 +215,10 @@ async function main(): Promise<void> {
   )
 
   // A stop is graceful: the gateway starts no new turn, keeps answering the owner (buttons,
-  // stops, messages that join a running turn), and waits for the running turns to end. What is
-  // still running when the time is up, or at a second signal, is cut and taken up at the next
-  // start; inputs for new turns wait on disk.
+  // stops), and waits for the running turns at work to end. A turn that waits for the owner's
+  // confirmation or for the deploy that stops the gateway is not waited for. What is still running
+  // when the time is up, or at a second signal, is cut and taken up at the next start; inputs that
+  // come meanwhile wait on disk.
   let phase: 'running' | 'draining' | 'stopping' = 'running'
   const stop = () => {
     if (phase === 'stopping') return
@@ -251,14 +252,20 @@ async function main(): Promise<void> {
     const waitMs = config.sessions.drainSeconds * 1000
     log.info('shutting down: waiting for the running turns', {
       signal,
-      sessions: sessions.busySessions(),
+      awaited: sessions.awaitedTurns(),
+      busy: sessions.busySessions(),
       seconds: config.sessions.drainSeconds,
     })
     void (async () => {
       const ended = await sessions.waitForTurns(waitMs)
       if (!ended)
         log.warn('turns cut by the stop: taken up after the start', {
-          sessions: sessions.busySessions(),
+          sessions: sessions.awaitedTurns(),
+        })
+      const left = sessions.busySessions()
+      if (left.length > 0)
+        log.info('turns cut without a wait: taken up after the start', {
+          sessions: left,
         })
       stop()
     })()

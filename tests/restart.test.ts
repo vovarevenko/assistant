@@ -228,7 +228,7 @@ test('the restart work: turns cut short, then the deploy outcome, then the input
   sessions.dispatch(get(waiting.id), { text: 'and this', origin: 'owner' })
   assert.equal(
     transport.sent.filter(
-      message => message.markdown === `_${t('restart.deferred')}_`,
+      message => message.markdown === `_${t('restart.deferredSoon')}_`,
     ).length,
     1,
     'the owner hears once that the messages wait for the restart',
@@ -335,4 +335,146 @@ test('a stopping gateway with no turn in progress stops at once', async () => {
   assert.deepEqual(sessions.busySessions(), [])
   assert.equal(await sessions.waitForTurns(60_000), true)
   await sessions.waitForProcesses(60_000)
+})
+
+/** A stand-in for the process of a session: busy or not, recording what it is given. */
+interface FakeProcess {
+  busy: boolean
+  isClosed: boolean
+  pushed: string[]
+  push: (input: TurnInput) => void
+  release: () => TurnInput[]
+  close: () => void
+}
+
+function fakeProcess(busy: boolean): FakeProcess {
+  const made: FakeProcess = {
+    busy,
+    isClosed: false,
+    pushed: [],
+    push: input => {
+      made.pushed.push(input.text)
+    },
+    release: () => {
+      made.isClosed = true
+      return []
+    },
+    close: () => {
+      made.isClosed = true
+    },
+  }
+  return made
+}
+
+function internals(sessions: Sessions) {
+  return sessions as unknown as {
+    live: Map<string, FakeProcess>
+    asking: Map<string, number>
+  }
+}
+
+test('a stopping gateway lets no running turn grow: what comes for it waits for the start', async () => {
+  const { store, home, sessions, restarted } = await setup()
+  const get = getter(store)
+  const busy = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 7,
+    claudeSessionId: 'c-1',
+  })
+  const process = fakeProcess(true)
+  internals(sessions).live.set(busy.id, process)
+  sessions.dispatch(get(busy.id), { text: 'before', origin: 'owner' })
+  sessions.beginStop()
+  sessions.dispatch(get(busy.id), { text: 'meanwhile', origin: 'owner' })
+  assert.deepEqual(process.pushed, ['before'])
+  assert.deepEqual(
+    restarted()
+      .takeRestartWork()
+      .work.map(entry => entry.input.text),
+    ['meanwhile'],
+  )
+})
+
+test('a stop waits only for turns at work, not for a confirmation or the deploy that stops it', async () => {
+  const { store, home, sessions, transport } = await setup()
+  const get = getter(store)
+  const make = (threadId: number, title: string) =>
+    store.createSession({
+      kind: 'assistant',
+      cwd: home.dir,
+      chatId: PRIMARY_ID,
+      threadId,
+      title,
+      claudeSessionId: `c-${String(threadId)}`,
+    })
+  const working = make(1, 'Почта')
+  const asking = make(2, 'Письмо')
+  const deploying = make(3, 'Выкладка')
+  const command = make(4, 'Тема проекта')
+  const idle = make(5, 'Разговор')
+  const { live } = internals(sessions)
+  for (const row of [working, asking, deploying, command])
+    live.set(row.id, fakeProcess(true))
+  internals(sessions).asking.set(asking.id, 1)
+
+  sessions.noteDeployStarted(deploying.id)
+  sessions.noteDeployStarted(command.id)
+  sessions.beginStop()
+  // The deploy script signals the gateway and exits: the tool call of the turn returns.
+  sessions.noteDeployFinished(deploying.id, true)
+  // A `/deploy` sent from a thread whose session works: no turn of it waits for the deploy.
+  sessions.noteDeployFinished(command.id)
+  assert.deepEqual(
+    sessions.awaitedTurns().toSorted(),
+    [command.id, working.id].toSorted(),
+  )
+
+  sessions.dispatch(get(idle.id), { text: 'hello', origin: 'owner' })
+  const notice = transport.sent.at(-1)?.markdown ?? ''
+  assert.match(notice, /жду, пока закончат: /)
+  assert.ok(notice.includes('[Почта](https://t.me/test_bot/1)'), notice)
+  assert.ok(notice.includes('[Тема проекта](https://t.me/test_bot/4)'), notice)
+  assert.ok(!notice.includes('Письмо') && !notice.includes('Выкладка'), notice)
+  assert.match(notice, /не дольше 10 мин/)
+
+  const quick = sessions.quickSummary({ chatId: PRIMARY_ID })
+  assert.match(quick, /⏳ Перезапуск ждёт 0 мин из 10, пока закончат: /)
+  assert.match(
+    quick,
+    /\[Письмо\]\(https:\/\/t\.me\/test_bot\/2\), ждёт подтверждения/,
+  )
+
+  for (const row of [working, command]) {
+    const process = live.get(row.id)
+    if (process) process.busy = false
+  }
+  assert.equal(
+    await sessions.waitForTurns(60_000, 1),
+    true,
+    'the turns that only wait end with the stop',
+  )
+})
+
+test('a deploy whose end the gateway heard just before the signal still stops it', async () => {
+  const { store, home, sessions } = await setup()
+  const deploying = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 3,
+    claudeSessionId: 'c-3',
+  })
+  internals(sessions).live.set(deploying.id, fakeProcess(true))
+  sessions.noteDeployStarted(deploying.id)
+  sessions.noteDeployFinished(deploying.id, true)
+  assert.equal(store.kvGet('deploy:origin'), undefined)
+  sessions.beginStop()
+  assert.deepEqual(sessions.awaitedTurns(), [])
+  assert.equal(
+    store.kvGet('deploy:origin'),
+    deploying.id,
+    'the session hears the outcome after the start',
+  )
 })

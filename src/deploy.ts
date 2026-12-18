@@ -163,19 +163,21 @@ export class Deployer {
  * Runs a deploy so that a restart of the gateway in the middle of it is reported back: the
  * session that is told about the outcome is remembered until the command ends. Without a
  * session the owner gets the general notice after the restart. Shared by the assistant's
- * `project_deploy` tool and the `/deploy` command.
+ * `project_deploy` tool and the `/deploy` command; `inTurn` tells the tool, whose turn waits
+ * for the deploy.
  */
 export async function runTracked(
   deployer: Deployer,
   sessions: Pick<Sessions, 'noteDeployStarted' | 'noteDeployFinished'>,
   card: ProjectCard,
   originSessionId: string | undefined,
+  inTurn = false,
 ): Promise<DeployResult> {
   if (originSessionId) sessions.noteDeployStarted(originSessionId)
   try {
     return await deployer.run(card)
   } finally {
-    // Reaching this line means the deploy did not restart the gateway.
-    if (originSessionId) sessions.noteDeployFinished(originSessionId)
+    // Reaching this line during a stop means the deploy is the one that stops the gateway.
+    if (originSessionId) sessions.noteDeployFinished(originSessionId, inTurn)
   }
 }

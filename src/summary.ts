@@ -11,9 +11,9 @@ import { wallClock, zonedToEpoch } from './time.ts'
 
 /**
  * The part of the status summary the gateway computes on its own, without a model: the date,
- * the questions sessions wait an answer to, the sessions at work, the next scheduled tasks and
- * the line of the weekly limit. `/status` sends it at once, and the `status` skill takes the same
- * text through a tool, so that both tell the same numbers.
+ * the questions sessions wait an answer to, the sessions at work and the restart that waits for
+ * them, the next scheduled tasks and the line of the weekly limit. `/status` sends it at once,
+ * and the `status` skill takes the same text through a tool, so that both tell the same numbers.
  */
 
 const MINUTE = 60_000
@@ -38,6 +38,16 @@ const SUMMARY_TASK = '`status`'
  */
 export const STATUS_REQUEST =
   'The owner sent the /status command. The gateway has already sent the part it computes itself (date, questions of sessions, schedule, limit). Make only the part that needs you, following the `status` skill in its /status mode.'
+
+/** A graceful stop under way: when it began, how long it waits at most, and for which sessions. */
+export interface RestartWait {
+  since: number
+  limitMs: number
+  /** Sessions of the realm whose turns the restart waits for. */
+  awaited: SessionRow[]
+  /** The restart also waits for turns of other realms, which the realm does not see. */
+  elsewhere: boolean
+}
 
 export interface QuickSummaryInput {
   now: number
@@ -64,6 +74,8 @@ export interface QuickSummaryInput {
     since?: number
     asking?: boolean
   }
+  /** The restart that waits for running turns, while it waits. */
+  restart?: RestartWait
 }
 
 /** Whole minutes from `from` to `to`, never below zero. */
@@ -178,6 +190,32 @@ function working(input: QuickSummaryInput): string[] {
   return [...running, ...queued]
 }
 
+/**
+ * The line of a restart that waits: how long it has waited, its limit, and the threads it waits
+ * for. Empty when no restart waits.
+ */
+export function restartLine(
+  input: Pick<QuickSummaryInput, 'now' | 'restart' | 'threadLink'>,
+): string {
+  const { restart } = input
+  if (!restart) return ''
+  const minutes = minutesBetween(restart.since, input.now)
+  const limit = Math.ceil(restart.limitMs / MINUTE)
+  if (restart.awaited.length === 0)
+    return `⏳ ${
+      restart.elsewhere
+        ? t('summary.restartElsewhere', { minutes, limit })
+        : t('summary.restartSoon')
+    }`
+  return `⏳ ${t('summary.restart', {
+    minutes,
+    limit,
+    threads: restart.awaited
+      .map(session => threadName(session, input))
+      .join(', '),
+  })}`
+}
+
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
 
 /** The nearest runs of scheduled tasks, each task once, without the summary itself. */
@@ -266,11 +304,15 @@ export function limitLine(input: QuickSummaryInput): string {
 export function quickSummary(input: QuickSummaryInput): string {
   const asked = questions(input)
   const active = working(input)
+  const restart = restartLine(input)
   const planned = schedule(input)
   const limit = limitLine(input)
+  const work = [restart, active.length > 0 ? numbered(active) : ''].filter(
+    Boolean,
+  )
   const blocks = [
     asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
-    active.length > 0 ? `${t('summary.working')}\n${numbered(active)}` : '',
+    work.length > 0 ? `${t('summary.working')}\n${work.join('\n')}` : '',
     planned.length > 0 ? `${t('summary.schedule')}\n${numbered(planned)}` : '',
     limit,
   ].filter(Boolean)

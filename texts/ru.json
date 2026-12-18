@@ -73,6 +73,9 @@
   "summary.minutes": "{minutes} мин",
   "summary.queued": "в очереди",
   "summary.asking": "ждёт подтверждения",
+  "summary.restart": "Перезапуск ждёт {minutes} мин из {limit}, пока закончат: {threads}",
+  "summary.restartElsewhere": "Перезапуск ждёт {minutes} мин из {limit}",
+  "summary.restartSoon": "Шлюз перезапускается",
   "summary.schedule": "По расписанию:",
   "summary.limitDays": "осталось {percent}% лимита на {days} {unit}",
   "summary.limitUntil": "осталось {percent}% лимита до {time}",
@@ -128,5 +131,7 @@
 
   "update.applied": "Обновление применено: {previous} → {current}.",
   "update.rolledBack": "Новая версия {failed} не запустилась, шлюз вернулся на {restored}.",
-  "restart.deferred": "⏳ Я обновляюсь, это займёт до 10 минут. Сообщение получил, отвечу сразу после обновления."
+  "restart.deferred": "⏳ Я обновляюсь и жду, пока закончат: {threads}. Это не дольше {minutes} мин. Сообщение получил, отвечу сразу после обновления.",
+  "restart.deferredElsewhere": "⏳ Я обновляюсь, это займёт не дольше {minutes} мин. Сообщение получил, отвечу сразу после обновления.",
+  "restart.deferredSoon": "⏳ Я обновляюсь, это займёт около минуты. Сообщение получил, отвечу сразу после обновления."
 }
