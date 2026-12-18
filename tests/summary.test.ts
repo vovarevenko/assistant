@@ -220,7 +220,7 @@ test('the schedule is one list by time: today and tomorrow whole, then up to ten
   ])
 })
 
-test('the schedule adds later days only up to ten runs, and never cuts today and tomorrow', () => {
+test('the schedule adds later days whole while it has under ten runs, and never cuts a day', () => {
   const later = Array.from({ length: 8 }, (_, i) =>
     scheduled(`позже ${String(i)}`, `2026-12-21 1${String(i)}:00`),
   )
@@ -228,10 +228,22 @@ test('the schedule adds later days only up to ten runs, and never cuts today and
     scheduled(`сегодня ${String(i)}`, `2026-12-18 1${String(i)}:00`),
   )
   const text = summary({ tasks: [...later, ...today] })
-  assert.equal(text.match(/• /g)?.length, 10)
+  assert.equal(text.match(/• /g)?.length, 11)
   assert.ok(text.includes('• 🤖 пн 10:00 — позже 0'))
-  assert.ok(text.includes('• 🤖 пн 16:00 — позже 6'))
-  assert.ok(!text.includes('позже 7'))
+  assert.ok(text.includes('• 🤖 пн 17:00 — позже 7'))
+  const spread = summary({
+    tasks: [
+      ...Array.from({ length: 9 }, (_, i) =>
+        scheduled(`завтра ${String(i)}`, `2026-12-19 1${String(i)}:00`),
+      ),
+      scheduled('день один', '2026-12-20 10:00'),
+      scheduled('день один б', '2026-12-20 11:00'),
+      scheduled('день два', '2026-12-21 10:00'),
+    ],
+  })
+  assert.equal(spread.match(/• /g)?.length, 11)
+  assert.ok(spread.includes('день один б'))
+  assert.ok(!spread.includes('день два'))
   const crowded = Array.from({ length: 12 }, (_, i) =>
     scheduled(
       `завтра ${String(i)}`,

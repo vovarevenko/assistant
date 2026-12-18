@@ -275,8 +275,8 @@ function merged(runs: Run[], timezone: string): string[] {
 }
 
 /**
- * Scheduled runs in the next days, one list by time: those of today and tomorrow, then more up
- * to `SCHEDULE_SIZE`.
+ * Scheduled runs in the next days, one list by time: those of today and tomorrow, then whole
+ * days while the list is shorter than `SCHEDULE_SIZE`.
  */
 function schedule(input: QuickSummaryInput): string[] {
   const { now, timezone, language } = input
@@ -320,13 +320,16 @@ function schedule(input: QuickSummaryInput): string[] {
       ]
     })
     .toSorted((a, b) => a.at - b.at)
-  // Today and tomorrow are listed whole; the later days only fill what is left of the size.
-  const near = runs.filter(run => run.ahead <= 1)
+  // Today and tomorrow are listed whole; then whole days are added while the list is shorter
+  // than the size, so a day that is started is never cut.
+  const chosen = runs.filter(run => run.ahead <= 1)
   const later = runs.filter(run => run.ahead > 1)
-  const chosen = [
-    ...near,
-    ...later.slice(0, Math.max(0, SCHEDULE_SIZE - near.length)),
-  ]
+  for (const run of later) {
+    // Only the day that is already started goes on after the size is reached.
+    if (chosen.length >= SCHEDULE_SIZE && chosen.at(-1)?.ahead !== run.ahead)
+      break
+    chosen.push(run)
+  }
   return merged(chosen, timezone)
 }
 
