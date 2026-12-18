@@ -123,7 +123,7 @@ const scheduling = {
     .boolean()
     .optional()
     .describe(
-      'A reminder to the owner about something they do themselves, not work for the assistant or an executor. The status summary marks it with a person instead of a robot',
+      'The owner takes part: something they do themselves, or a discussion or decision with them, even when an executor or the assistant runs it. Not for work done without the owner. The status summary marks it with a person instead of a robot',
     ),
   report: z
     .enum(['always', 'important', 'silent'])
@@ -777,7 +777,12 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
       'task_create',
       'Create a task in Linear. By default it is delegated to the assistant and runs at once; `run`, `at` and `repeat` schedule it; `parent` makes it a sub-task.',
       {
-        title: z.string().min(1),
+        title: z
+          .string()
+          .min(1)
+          .describe(
+            'Short: the status summary shows it as is. For a scheduled task, the area and the matter, e.g. "English: today\'s lesson", without the day of the week: the summary groups runs by day',
+          ),
         description: z
           .string()
           .optional()

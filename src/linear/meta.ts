@@ -32,8 +32,9 @@ export interface TaskMeta {
   effort?: string
   ultracode?: boolean
   /**
-   * The task reminds the owner of something they do themselves, not work for the assistant. Only
-   * the status summary tells the two apart; the scheduler runs both the same way.
+   * The owner takes part in the task: they do it themselves, or it is a discussion or a decision
+   * with them, even when an executor runs it. Only the status summary tells such a task from work
+   * done without the owner; the scheduler runs both the same way.
    */
   reminder?: boolean
   report: ReportMode
