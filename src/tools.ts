@@ -261,8 +261,16 @@ export function sessionCard(
   }
   // Sessions that finished turns before full answers were kept have only the short preview.
   const unrecorded = !session.last_turn && Boolean(session.summary)
+  const resume =
+    session.last_turn !== 'interrupted'
+      ? ''
+      : session.resume === 'due'
+        ? '; the gateway takes it up at its next start'
+        : session.resume === 'sent'
+          ? '; the gateway asked the session to go on'
+          : '; not taken up by the gateway, it waits for the owner'
   const turn = session.last_turn
-    ? `last turn: ${LAST_TURN[session.last_turn] ?? session.last_turn}, ${ago(session.last_activity_at, now)}`
+    ? `last turn: ${LAST_TURN[session.last_turn] ?? session.last_turn}${resume}, ${ago(session.last_activity_at, now)}`
     : unrecorded
       ? 'last turn: outcome not recorded, the full answer was not kept'
       : 'no finished turn yet'
