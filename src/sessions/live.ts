@@ -60,6 +60,8 @@ export interface LiveSessionOptions {
    * no drafts.
    */
   target(): ChatTarget | undefined
+  /** Whether the turn waits for the owner now, as for a confirmation: "typing…" is not shown. */
+  waitsForOwner?(): boolean
   historyNotice(): string | undefined
   /** Told of the conversation and the folder of each start Claude Code reports. */
   onClaudeSession(claudeSessionId: string, cwd: string): void
@@ -319,10 +321,14 @@ export class LiveSession {
     this.startTyping(target)
   }
 
-  /** Shows "typing…" for the whole turn, tool calls and thinking included. */
+  /**
+   * Shows "typing…" for the whole turn, tool calls and thinking included, but not while the turn
+   * waits for the owner.
+   */
   private startTyping(target: ChatTarget): void {
     this.stopTyping()
     const send = () => {
+      if (this.opts.waitsForOwner?.()) return
       // The indicator is a hint: a failed one is not worth interrupting the turn for.
       this.opts.transport.typing(target).catch((error: unknown) => {
         log.debug('typing update failed', { error })

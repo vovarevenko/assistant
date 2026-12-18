@@ -761,6 +761,7 @@ export class Sessions {
         const current = this.store.getSession(session.id)
         return current ? this.target(current) : undefined
       },
+      waitsForOwner: () => this.asking.has(session.id),
       historyNotice: () =>
         this.store.kvGet<boolean>(lostKey(session.id))
           ? HISTORY_LOST
