@@ -902,3 +902,56 @@ test('other commands in a new thread make it a session too, and leave the state 
   assert.equal(kept.last_text, '')
   assert.equal(kept.last_request, '')
 })
+
+/** A photo with a caption that Telegram put into a thread it opened for it. */
+function photoInThread(threadId: number, caption: string): Update {
+  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, '')
+  if (update.message) {
+    delete update.message.text
+    update.message.caption = caption
+    update.message.photo = [
+      { file_id: 'p1', file_unique_id: 'u1', width: 90, height: 90 },
+    ]
+    update.message.message_thread_id = threadId
+    update.message.is_topic_message = true
+  }
+  return update
+}
+
+/** The service message Telegram sends when it opens a thread for a message of the owner. */
+function threadOpened(threadId: number): Update {
+  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, '')
+  if (update.message) {
+    delete update.message.text
+    update.message.message_id = threadId
+    update.message.message_thread_id = threadId
+    update.message.forum_topic_created = {
+      name: 'Owner text',
+      icon_color: 0x6f_b9_f0,
+      is_name_implicit: true,
+    }
+  }
+  return update
+}
+
+test('a photo in a thread Telegram opened starts an assistant session there and marks the thread', async () => {
+  const { bot, store, transport, sessions } = await deployFixture()
+  const asked: string[] = []
+  // The real dispatch starts Claude Code; here it only records what the session would get.
+  sessions.dispatch = (_session, input) => {
+    asked.push(input.text)
+  }
+  await bot.handleUpdate(threadOpened(90))
+  assert.equal(
+    store.findSessionByThread(PRIMARY_ID, 90),
+    undefined,
+    'the service message opens no session',
+  )
+  await bot.handleUpdate(photoInThread(90, 'Fewer words, please'))
+  const session = store.findSessionByThread(PRIMARY_ID, 90)
+  assert.equal(session?.kind, 'assistant')
+  assert.deepEqual(transport.marked, [90])
+  assert.deepEqual(transport.createdAssistant, [], 'no thread of its own')
+  assert.equal(asked.length, 1)
+  assert.ok(asked[0]?.startsWith('Fewer words, please'))
+})
