@@ -206,3 +206,31 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
     },
   ])
 })
+
+test('the blank line between a list and the next block reaches Telegram untouched', async () => {
+  const markdown = [
+    'Нужно от тебя:',
+    '',
+    '1. Пункт',
+    '2. Пункт',
+    '',
+    'Почта:',
+    '',
+    '- Пункт',
+    '',
+    '## Заголовок',
+    '',
+    'Абзац.',
+  ].join('\n')
+  const sent: unknown[] = []
+  const bot = {
+    api: {
+      sendRichMessage: (_chatId: number, rich: unknown) => {
+        sent.push(rich)
+        return Promise.resolve({ message_id: sent.length })
+      },
+    },
+  } as unknown as Bot
+  await new TelegramTransport(bot).send(TARGET, markdown)
+  assert.deepEqual(sent, [{ markdown }])
+})
