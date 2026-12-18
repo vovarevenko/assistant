@@ -94,7 +94,7 @@ export function enabledConnectors(
     connectors.push({
       name: 'subscriptions',
       summary:
-        'Calendars the owner is subscribed to (sport fixtures, holidays and other feeds): tools `mcp__subscriptions__*`. iCloud keeps such a calendar empty, so `mcp__calendar__list_events` gives nothing for it; read its events with `list_events` here, which downloads the feed. Events of a holiday feed carry `dayOff`.',
+        'Calendars the owner is subscribed to (sport fixtures, holidays and other feeds): tools `mcp__subscriptions__*`. iCloud keeps such a calendar empty, so `mcp__calendar__list_events` gives nothing for it; read its events with `list_events` here, which downloads the feed.',
       server: () => subscriptionsServer(source, settings),
     })
   }

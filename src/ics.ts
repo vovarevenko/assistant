@@ -38,8 +38,6 @@ export interface IcsEvent {
   location: string | undefined
   description: string | undefined
   categories: string[]
-  /** Apple's mark of a day off or a moved working day in its holiday feeds. */
-  appleSpecialDay: string | undefined
 }
 
 export interface IcsCalendar {
@@ -158,7 +156,6 @@ function eventFrom(properties: IcsProperty[]): IcsEvent | undefined {
       .flatMap(p => p.value.split(/(?<!\\),/).map(unescapeText))
       .map(category => category.trim())
       .filter(Boolean),
-    appleSpecialDay: text('X-APPLE-SPECIAL-DAY')?.trim().toUpperCase(),
   }
 }
 

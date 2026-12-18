@@ -3,7 +3,6 @@ import { test } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
 import { classifyAssistantCall } from '../src/agent/permissions.ts'
-import { easterSunday, isDayOff } from '../src/holidays.ts'
 import { decodeFeed, expandEvents, parseIcs } from '../src/ics.ts'
 import {
   describeInstances,
@@ -110,83 +109,6 @@ test('a yearly rule repeats until its count runs out', () => {
   assert.deepEqual(occurrences(SPAIN, '2030-01-01', '2030-12-31'), [])
 })
 
-test('only public non-working holidays of a holiday feed are days off', () => {
-  const calendar = parseIcs(SPAIN)
-  const { fromMs, toMs } = requestWindow('2026-01-01', '2026-12-31', ZONE)
-  const events = describeInstances(
-    calendar,
-    expandEvents(calendar.events, fromMs, toMs, ZONE),
-  )
-  assert.deepEqual(
-    events.map(event => [event.start, event.title, event.dayOff]),
-    [
-      ['2026-01-01', 'Año Nuevo', true],
-      ['2026-04-03', 'Viernes Santo', true],
-      // Regional holidays are not days off for the country.
-      ['2026-04-06', 'Lunes de Pascua', false],
-      ['2026-06-24', 'San Juan', false],
-    ],
-  )
-})
-
-test('Russian holidays: the days of the Labour Code are off, observances are not', () => {
-  for (const date of [
-    '2026-01-01',
-    '2026-01-05',
-    '2026-01-07',
-    '2026-01-08',
-    '2026-02-23',
-    '2026-03-08',
-    '2026-05-01',
-    '2026-05-09',
-    '2026-06-12',
-    '2026-11-04',
-  ])
-    assert.equal(isDayOff(date, 'RU', undefined), true, date)
-  for (const date of [
-    '2026-01-14', // Старый Новый год
-    '2026-01-25', // Татьянин день
-    '2026-04-01', // День смеха
-    '2026-04-12', // День космонавтики
-    '2026-12-12', // День Конституции, a working day since 2005
-    '2027-12-31', // a possible transfer, not a holiday
-  ])
-    assert.equal(isDayOff(date, 'RU', undefined), false, date)
-})
-
-test('Spanish national holidays are off, Good Friday moves with Easter', () => {
-  for (const date of [
-    '2026-01-06',
-    '2026-04-03',
-    '2027-03-26',
-    '2026-08-15',
-    '2026-10-12',
-    '2026-11-01',
-    '2026-12-06',
-    '2026-12-08',
-    '2026-12-25',
-  ])
-    assert.equal(isDayOff(date, 'ES', undefined), true, date)
-  for (const date of ['2026-04-05', '2026-04-06', '2026-06-24', '2026-12-26'])
-    assert.equal(isDayOff(date, 'ES', undefined), false, date)
-})
-
-test("Apple's own day-off mark wins, and an unknown country stays unknown", () => {
-  assert.equal(isDayOff('2026-10-01', 'CN', 'WORK-HOLIDAY'), true)
-  assert.equal(isDayOff('2026-09-27', 'CN', 'ALTERNATE-WORKDAY'), false)
-  assert.equal(isDayOff('2026-01-01', 'RU', 'ALTERNATE-WORKDAY'), false)
-  assert.equal(isDayOff('2026-07-04', 'US', undefined), undefined)
-  assert.equal(isDayOff('2026-07-04', undefined, undefined), undefined)
-})
-
-test('Western Easter falls where the church calendar puts it', () => {
-  assert.equal(easterSunday(2024), '03-31')
-  assert.equal(easterSunday(2025), '04-20')
-  assert.equal(easterSunday(2026), '04-05')
-  assert.equal(easterSunday(2027), '03-28')
-  assert.equal(easterSunday(2038), '04-25')
-})
-
 const FIXTURES = feed(
   'BEGIN:VCALENDAR',
   'X-WR-CALNAME:Football Club',
@@ -229,11 +151,10 @@ const FIXTURES = feed(
   'END:VCALENDAR',
 )
 
-test('times are given in the owner zone, and events of a sport feed carry no day-off mark', () => {
+test('times are given in the owner zone', () => {
   const calendar = parseIcs(FIXTURES)
   const { fromMs, toMs } = requestWindow('2026-12-20', '2026-12-21', ZONE)
   const events = describeInstances(
-    calendar,
     expandEvents(calendar.events, fromMs, toMs, ZONE),
   )
   assert.deepEqual(events, [

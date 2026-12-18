@@ -5,7 +5,6 @@ import {
 } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
 
-import { isDayOff } from './holidays.ts'
 import {
   decodeFeed,
   expandEvents,
@@ -351,18 +350,12 @@ export interface SubscriptionEvent {
   end: string
   location?: string
   categories?: string[]
-  /** For a holiday feed: whether the day is a public day off; absent when unknown. */
-  dayOff?: boolean
 }
 
 /** Events of one feed in the shape the tool gives them. */
 export function describeInstances(
-  calendar: IcsCalendar,
   instances: IcsInstance[],
 ): SubscriptionEvent[] {
-  const holidays =
-    calendar.region !== undefined ||
-    calendar.events.some(event => event.appleSpecialDay !== undefined)
   return instances.map(instance => {
     const { event } = instance
     const described: SubscriptionEvent = {
@@ -373,14 +366,6 @@ export function describeInstances(
     }
     if (event.location) described.location = event.location
     if (event.categories.length > 0) described.categories = event.categories
-    if (holidays && instance.allDay) {
-      const dayOff = isDayOff(
-        instance.start,
-        calendar.region,
-        event.appleSpecialDay,
-      )
-      if (dayOff !== undefined) described.dayOff = dayOff
-    }
     return described
   })
 }
@@ -503,7 +488,7 @@ export function subscriptionsServer(
       ),
       tool(
         'list_events',
-        'Events of the subscribed calendars in a window, with recurrences expanded, sorted by start; times are in the owner time zone. Each line names its calendar. Events of a holiday feed carry `dayOff`: true for a public non-working holiday, false for an observance or a working day; absent when unknown.',
+        'Events of the subscribed calendars in a window, with recurrences expanded, sorted by start; times are in the owner time zone. Each line names its calendar.',
         {
           from: WHEN.describe(
             'Start of the window in the owner time zone, YYYY-MM-DD or YYYY-MM-DD HH:mm',
@@ -517,12 +502,8 @@ export function subscriptionsServer(
             .describe(
               'Names of the calendars to read, as `list_calendars` gives them; all by default',
             ),
-          days_off_only: z
-            .boolean()
-            .default(false)
-            .describe('Give only the days off of holiday feeds'),
         },
-        reply(async ({ from, to, calendars, days_off_only }) => {
+        reply(async ({ from, to, calendars }) => {
           const { fromMs, toMs } = requestWindow(from, to, settings.timezone)
           const wanted = calendars?.map(name => name.trim().toLowerCase())
           const { feeds, error } = await named()
@@ -548,9 +529,8 @@ export function subscriptionsServer(
               toMs,
               settings.timezone,
             )
-            for (const event of describeInstances(item.feed, instances))
-              if (!days_off_only || event.dayOff === true)
-                events.push({ calendar: item.name, ...event })
+            for (const event of describeInstances(instances))
+              events.push({ calendar: item.name, ...event })
           }
           events.sort((a, b) => a.start.localeCompare(b.start))
           lines.push(...events.map(json))
