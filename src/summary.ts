@@ -18,9 +18,15 @@ import { wallClock, zonedToEpoch } from './time.ts'
 
 const MINUTE = 60_000
 const HOUR = 3_600_000
+const DAY = 24 * HOUR
 const WEEK_HOURS = 7 * 24
-/** How many scheduled tasks the summary lists. */
-export const SCHEDULE_SIZE = 5
+/** How many scheduled tasks the summary lists at least, the runs of today and tomorrow apart. */
+export const SCHEDULE_SIZE = 10
+/** How many days ahead of today the schedule looks. */
+const SCHEDULE_DAYS = 6
+/** A task that reminds the owner of something to do, and a run the assistant or an executor does. */
+const REMINDER = '👤'
+const AUTORUN = '🤖'
 /** Weekly use within this many points of the elapsed share of the week counts as an even pace. */
 const EVEN_PACE_POINTS = 5
 /**
@@ -84,6 +90,9 @@ const minutesBetween = (from: number, to: number) =>
 
 const numbered = (items: string[]) =>
   items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
+
+const capitalize = (text: string) =>
+  text.charAt(0).toLocaleUpperCase() + text.slice(1)
 
 const pad = (value: number) => String(value).padStart(2, '0')
 
@@ -218,14 +227,19 @@ export function restartLine(
 
 const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
 
-/** The nearest runs of scheduled tasks, each task once, without the summary itself. */
+/** Scheduled runs in the next days: those of today and tomorrow, then more up to `SCHEDULE_SIZE`. */
 function schedule(input: QuickSummaryInput): string[] {
   const { now, timezone, language } = input
   const weekday = new Intl.DateTimeFormat(language, {
-    weekday: 'short',
+    weekday: 'long',
     timeZone: timezone,
   })
-  return input.tasks
+  const dayNumber = (epoch: number) => {
+    const w = wallClock(epoch, timezone)
+    return Math.floor(Date.UTC(w.year, w.month - 1, w.day) / DAY)
+  }
+  const today = dayNumber(now)
+  const runs = input.tasks
     .filter(
       task =>
         isOpen(task) &&
@@ -238,15 +252,35 @@ function schedule(input: QuickSummaryInput): string[] {
         meta.run === 'scheduled' && meta.at
           ? zonedToEpoch(meta.at, timezone)
           : undefined
-      return at !== undefined && at >= now ? [{ at, title: task.title }] : []
+      if (at === undefined || at < now) return []
+      const ahead = dayNumber(at) - today
+      if (ahead > SCHEDULE_DAYS) return []
+      return [{ at, ahead, title: task.title, reminder: meta.reminder }]
     })
     .toSorted((a, b) => a.at - b.at)
-    .slice(0, SCHEDULE_SIZE)
-    .map(({ at, title }) => {
+  // Today and tomorrow are listed whole; the later days only fill what is left of the size.
+  const near = runs.filter(run => run.ahead <= 1)
+  const later = runs.filter(run => run.ahead > 1)
+  const chosen = [
+    ...near,
+    ...later.slice(0, Math.max(0, SCHEDULE_SIZE - near.length)),
+  ]
+  const days = Map.groupBy(chosen, run => run.ahead)
+  return [...days.entries()].map(([ahead, items]) => {
+    const first = items[0]
+    const title =
+      ahead === 0
+        ? t('summary.today')
+        : ahead === 1
+          ? t('summary.tomorrow')
+          : `${capitalize(first ? weekday.format(first.at) : '')}:`
+    const lines = items.map(({ at, title: name, reminder }) => {
       const w = wallClock(at, timezone)
-      const day = weekday.format(at).replace(/\.$/, '')
-      return `${day} ${pad(w.day)}.${pad(w.month)}, ${pad(w.hour)}:${pad(w.minute)} — ${title}`
+      const who = reminder ? REMINDER : AUTORUN
+      return `${who} ${pad(w.hour)}:${pad(w.minute)} — ${name}`
     })
+    return `${title}\n${numbered(lines)}`
+  })
 }
 
 /**
@@ -307,16 +341,14 @@ export function quickSummary(input: QuickSummaryInput): string {
   const restart = restartLine(input)
   const planned = schedule(input)
   const limit = limitLine(input)
+  const head = [dateLine(input.now, input.timezone, input.language), limit]
   const work = [restart, active.length > 0 ? numbered(active) : ''].filter(
     Boolean,
   )
   const blocks = [
     asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
     work.length > 0 ? `${t('summary.working')}\n${work.join('\n')}` : '',
-    planned.length > 0 ? `${t('summary.schedule')}\n${numbered(planned)}` : '',
-    limit,
+    ...planned,
   ].filter(Boolean)
-  return [dateLine(input.now, input.timezone, input.language), ...blocks].join(
-    '\n\n',
-  )
+  return [head.filter(Boolean).join('\n'), ...blocks].join('\n\n')
 }
