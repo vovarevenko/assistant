@@ -16,7 +16,7 @@
   "approval.deny": "❌ Отклонить",
   "approval.allowed": "✅ Разрешено.",
   "approval.denied": "❌ Отклонено.",
-  "approval.cancelled": "Отменено: ход остановлен.",
+  "approval.cancelled": "Отменено, я остановился.",
   "approval.toast.allowed": "Разрешено",
   "approval.toast.denied": "Отклонено",
   "approval.toast.gone": "Запрос уже неактуален",
@@ -123,5 +123,5 @@
 
   "update.applied": "Обновление применено: {previous} → {current}.",
   "update.rolledBack": "Новая версия {failed} не запустилась, шлюз вернулся на {restored}.",
-  "restart.deferred": "⏳ Шлюз перезапускается и дожидается идущих ходов. Сообщение не потеряется: сессия возьмёт его сразу после перезапуска."
+  "restart.deferred": "⏳ Я обновляюсь, это займёт до 10 минут. Сообщение получил, отвечу сразу после обновления."
 }
