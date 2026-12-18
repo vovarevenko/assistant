@@ -351,6 +351,28 @@ function reactionKey(reaction: ReactionType): string {
   }
 }
 
+/**
+ * Log fields of a service message about a thread being opened or edited, undefined for any
+ * other message. The name is left out: Telegram takes it from the text of the owner. It tells
+ * what icon a thread Telegram opened starts with and who changes it after the gateway marks it.
+ */
+export function threadEvent(
+  message: Message,
+): Record<string, unknown> | undefined {
+  const created = message.forum_topic_created
+  const edited = message.forum_topic_edited
+  if (!created && !edited) return undefined
+  return {
+    chatId: message.chat.id,
+    threadId: message.message_thread_id,
+    event: created ? 'created' : 'edited',
+    iconId: (created ?? edited)?.icon_custom_emoji_id,
+    renamed: edited ? edited.name !== undefined : undefined,
+    implicitName: created ? created.is_name_implicit === true : undefined,
+    fromBot: message.from?.is_bot === true,
+  }
+}
+
 /** Reactions present in `now` and absent `before`: a removed reaction says nothing. */
 export function addedReactions(
   before: readonly ReactionType[],
@@ -659,6 +681,8 @@ export function attachHandlers(
   bot.on('message', async ctx => {
     const realm = realms.ofAccount(ctx.message.chat.id)
     if (!realm) return
+    const event = threadEvent(ctx.message)
+    if (event) log.info('thread service message', event)
     const inbound = await toInbound(ctx, realm.config, ctx.message, accounts)
     if (inbound) await sessions.receive(inbound)
   })

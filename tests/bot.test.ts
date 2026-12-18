@@ -16,6 +16,7 @@ import {
   createBot,
   DEPLOY_PREFIX,
   STATUS_REQUEST,
+  threadEvent,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
 import {
@@ -954,4 +955,36 @@ test('a photo in a thread Telegram opened starts an assistant session there and 
   assert.deepEqual(transport.createdAssistant, [], 'no thread of its own')
   assert.equal(asked.length, 1)
   assert.ok(asked[0]?.startsWith('Fewer words, please'))
+})
+
+test('a service message about a thread is told apart, without the name of the thread', () => {
+  const opened = threadOpened(90).message
+  assert.ok(opened)
+  assert.deepEqual(threadEvent(opened), {
+    chatId: PRIMARY_ID,
+    threadId: 90,
+    event: 'created',
+    iconId: undefined,
+    renamed: undefined,
+    implicitName: true,
+    fromBot: false,
+  })
+
+  const edited = threadOpened(91).message
+  assert.ok(edited)
+  delete edited.forum_topic_created
+  edited.forum_topic_edited = { icon_custom_emoji_id: '' }
+  assert.deepEqual(threadEvent(edited), {
+    chatId: PRIMARY_ID,
+    threadId: 91,
+    event: 'edited',
+    iconId: '',
+    renamed: false,
+    implicitName: undefined,
+    fromBot: false,
+  })
+
+  const photo = photoInThread(90, 'caption').message
+  assert.ok(photo)
+  assert.equal(threadEvent(photo), undefined)
 })
