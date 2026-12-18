@@ -1291,22 +1291,36 @@ export class Sessions {
    */
   async markAssistantThreads(): Promise<void> {
     const key = 'assistant-thread-icons'
-    if (this.store.kvGet<boolean>(key)) return
-    for (const session of this.store.listSessions()) {
-      if (
-        session.kind !== 'assistant' ||
-        session.chat_id === null ||
-        session.thread_id === null
-      )
-        continue
+    if (this.store.kvGet<boolean>(key)) {
+      log.info('assistant thread icons: already done, skipped')
+      return
+    }
+    const open = this.store.listSessions()
+    const threads = open.filter(
+      session =>
+        session.kind === 'assistant' &&
+        session.chat_id !== null &&
+        session.thread_id !== null,
+    )
+    log.info('assistant thread icons: started', {
+      sessions: open.length,
+      threads: threads.length,
+    })
+    for (const session of threads) {
       // oxlint-disable-next-line no-await-in-loop -- one request at a time stays within the limits of Telegram
       const marked = await this.transport.markAssistantThread(
-        session.chat_id,
-        session.thread_id,
+        session.chat_id ?? 0,
+        session.thread_id ?? 0,
       )
-      if (!marked) return
+      if (!marked) {
+        log.warn(
+          'assistant thread icons: no icon, will retry at the next start',
+        )
+        return
+      }
     }
     this.store.kvSet(key, true)
+    log.info('assistant thread icons: done', { threads: threads.length })
   }
 
   /** The pinned "background" thread: silent reports and confirmations of sessions without a chat. */

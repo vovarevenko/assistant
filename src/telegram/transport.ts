@@ -65,7 +65,14 @@ export class TelegramTransport implements Transport {
       .then(stickers => {
         for (const emoji of ASSISTANT_ICONS) {
           const found = stickers.find(sticker => sticker.emoji === emoji)
-          if (found?.custom_emoji_id) return found.custom_emoji_id
+          if (found?.custom_emoji_id) {
+            log.info('thread icon chosen', {
+              emoji,
+              iconId: found.custom_emoji_id,
+              offered: stickers.length,
+            })
+            return found.custom_emoji_id
+          }
         }
         log.warn('no suitable thread icon among those Telegram offers', {
           offered: stickers.map(sticker => sticker.emoji),
@@ -94,6 +101,11 @@ export class TelegramTransport implements Transport {
           const topic = await this.bot.api.createForumTopic(chatId, name, {
             icon_custom_emoji_id: icon,
           })
+          log.info('thread created with the assistant icon', {
+            chatId,
+            threadId: topic.message_thread_id,
+            iconId: icon,
+          })
           return topic.message_thread_id
         } catch (error) {
           // An icon Telegram refuses must not cost the thread.
@@ -114,15 +126,28 @@ export class TelegramTransport implements Transport {
     threadId: number,
   ): Promise<boolean> {
     const icon = await this.assistantIcon()
-    if (!icon) return false
+    if (!icon) {
+      log.info('thread not marked: no icon', { chatId, threadId })
+      return false
+    }
     try {
       // Without `name` the title stays as it is.
       await this.bot.api.editForumTopic(chatId, threadId, {
         icon_custom_emoji_id: icon,
       })
+      log.info('thread marked with the assistant icon', {
+        chatId,
+        threadId,
+        iconId: icon,
+      })
     } catch (error) {
-      // The icon is already there, or the thread is gone: nothing to mark.
-      log.debug('cannot mark a thread', { chatId, threadId, error })
+      // The icon is already there, or the thread is gone: this thread stays as it is.
+      log.warn('cannot mark a thread', {
+        chatId,
+        threadId,
+        iconId: icon,
+        error,
+      })
     }
     return true
   }
