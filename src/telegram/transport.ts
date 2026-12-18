@@ -36,6 +36,51 @@ export function splitText(text: string, limit: number): string[] {
   return parts
 }
 
+/**
+ * A line that looks empty but is not whitespace for Telegram: the braille blank. Telegram drops
+ * the blank line between a list and the next block, so the heading of that block sticks to the
+ * last item; a line with this character keeps the gap. If it ever shows up wrong, a line with
+ * a single em dash "—" is the agreed fallback.
+ */
+export const BLOCK_GAP = '\u2800'
+
+const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s/
+const FENCE = /^\s*(?:```|~~~)/
+
+/**
+ * Puts `BLOCK_GAP` in the blank line that follows a list and precedes a block that is not part of
+ * it (a heading, a paragraph, a line of another kind). Code blocks, blank lines inside a list and
+ * repeated blank lines are left as they are.
+ */
+export function keepBlockGaps(markdown: string): string {
+  const lines = markdown.split('\n')
+  let fenced = false
+  let inList = false
+  return lines
+    .map((line, index) => {
+      if (FENCE.test(line)) {
+        fenced = !fenced
+        inList = false
+        return line
+      }
+      if (fenced) return line
+      if (line.trim() === '') {
+        const next = lines[index + 1]
+        const ends =
+          inList &&
+          next !== undefined &&
+          next.trim() !== '' &&
+          !LIST_ITEM.test(next) &&
+          !/^\s/.test(next)
+        return ends ? BLOCK_GAP : line
+      }
+      if (LIST_ITEM.test(line)) inList = true
+      else if (!/^\s/.test(line)) inList = false
+      return line
+    })
+    .join('\n')
+}
+
 function keyboard(buttons: Button[][] | undefined) {
   if (!buttons) return undefined
   return {
@@ -191,7 +236,7 @@ export class TelegramTransport implements Transport {
         // oxlint-disable-next-line no-await-in-loop -- the parts must arrive in order
         const message = await this.bot.api.sendRichMessage(
           target.chatId,
-          { markdown: part },
+          { markdown: keepBlockGaps(part) },
           other,
         )
         ids.push(message.message_id)
@@ -242,7 +287,7 @@ export class TelegramTransport implements Transport {
     await this.bot.api.editMessageText(
       chatId,
       messageId,
-      { markdown },
+      { markdown: keepBlockGaps(markdown) },
       { reply_markup: keyboard(buttons) },
     )
   }
@@ -262,7 +307,7 @@ export class TelegramTransport implements Transport {
       await this.bot.api.sendRichMessageDraft(
         target.chatId,
         draftId,
-        { markdown },
+        { markdown: keepBlockGaps(markdown) },
         other,
       )
     } catch {

@@ -24,7 +24,7 @@ import {
 } from '../src/outbox.ts'
 import { SessionError } from '../src/sessions/service.ts'
 import type { SessionRow } from '../src/store.ts'
-import { TelegramTransport } from '../src/telegram/transport.ts'
+import { keepBlockGaps, TelegramTransport } from '../src/telegram/transport.ts'
 import type { ChatTarget } from '../src/transport.ts'
 import { FakeTransport, testConfig } from './helpers.ts'
 
@@ -207,7 +207,9 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
   ])
 })
 
-test('the blank line between a list and the next block reaches Telegram untouched', async () => {
+const GAP = '\u2800'
+
+test('the blank line between a list and the next block is kept by a line Telegram does not drop', async () => {
   const markdown = [
     'Нужно от тебя:',
     '',
@@ -232,5 +234,43 @@ test('the blank line between a list and the next block reaches Telegram untouche
     },
   } as unknown as Bot
   await new TelegramTransport(bot).send(TARGET, markdown)
-  assert.deepEqual(sent, [{ markdown }])
+  assert.deepEqual(sent, [
+    {
+      markdown: [
+        'Нужно от тебя:',
+        '',
+        '1. Пункт',
+        '2. Пункт',
+        GAP,
+        'Почта:',
+        '',
+        '- Пункт',
+        GAP,
+        '## Заголовок',
+        '',
+        'Абзац.',
+      ].join('\n'),
+    },
+  ])
+})
+
+const same = (text: string) => {
+  assert.equal(keepBlockGaps(text), text)
+}
+
+test('only the blank line that ends a list is replaced', () => {
+  // A loose list, a continuation of an item and a list at the end stay as they are.
+  same('1. а\n\n2. б')
+  same('- а\n\n  продолжение\n- б')
+  same('- а\n')
+  // Repeated blank lines: only a blank line right before the next block is replaced.
+  assert.equal(keepBlockGaps('- а\n\n\nТекст'), `- а\n\n${GAP}\nТекст`)
+  // A blank line inside a code block, even one that follows list-like text, is code.
+  same('```\n- а\n\nТекст\n```')
+  assert.equal(
+    keepBlockGaps('- а\n```\nкод\n```\n\nТекст'),
+    '- а\n```\nкод\n```\n\nТекст',
+  )
+  // Text, a heading or a quote after a paragraph is no list.
+  same('Абзац.\n\nЕщё абзац.')
 })
