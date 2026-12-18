@@ -471,7 +471,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
 
     tool(
       'status_summary',
-      'The part of the status summary the gateway computes itself, as /status sends it: the date, questions of sessions, the next scheduled tasks and the line of the weekly limit. Ready to paste; your own session is left out.',
+      'The part of the status summary the gateway computes itself, as /status sends it: the date, questions of sessions, sessions at work, the next scheduled tasks and the line of the weekly limit. Ready to paste; your own session is left out.',
       {},
       reply(async () => {
         await deps.tasks?.sync()

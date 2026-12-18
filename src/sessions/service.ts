@@ -2125,6 +2125,7 @@ export class Sessions {
           session.status === 'running',
         queued: queued.has(session.id),
         since: this.turnStarted.get(session.id),
+        asking: this.asking.has(session.id),
       }),
     })
   }

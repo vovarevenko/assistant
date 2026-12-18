@@ -13,6 +13,7 @@ import type { Realms } from '../realms.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
+import { STATUS_REQUEST } from '../summary.ts'
 import { t } from '../texts.ts'
 import type { ChatTarget } from '../transport.ts'
 import { describeStranger, senderId } from './access.ts'
@@ -45,13 +46,6 @@ export const DEPLOY_PREFIX = 'dp'
  */
 export const CLEANUP_REQUEST =
   'The owner sent the /cleanup command: clean up the open sessions following the `cleanup` skill.'
-
-/**
- * What `/status` hands to the assistant. The gateway sends the part it computes itself at the
- * same moment, so the assistant makes only what needs a model.
- */
-export const STATUS_REQUEST =
-  'The owner sent the /status command. The gateway has already sent the part it computes itself (date, questions of sessions, schedule, limit). Make only the part that needs you, following the `status` skill in its /status mode.'
 
 /** The command menu. Built on demand: the language of the texts is chosen at startup. */
 function commandMenu(): { command: string; description: string }[] {

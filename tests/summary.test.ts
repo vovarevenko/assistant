@@ -3,7 +3,11 @@ import { test } from 'node:test'
 
 import type { LimitsSnapshot } from '../src/limits.ts'
 import { type SessionRow, Store, type TaskRow } from '../src/store.ts'
-import { quickSummary, type QuickSummaryInput } from '../src/summary.ts'
+import {
+  quickSummary,
+  type QuickSummaryInput,
+  STATUS_REQUEST,
+} from '../src/summary.ts'
 
 const HOUR = 3_600_000
 // Friday, 18 December 2026, 10:00 in Moscow.
@@ -228,20 +232,23 @@ function executor(store: Store, title: string, threadId?: number): SessionRow {
   return row
 }
 
-test('the work block lists running executors with minutes, then queued ones, after the questions', () => {
+test('the work block lists running sessions with minutes, then queued ones, after the questions', () => {
   const store = new Store(':memory:')
   const young = executor(store, 'blog · шапка', 4)
   const old = executor(store, 'blog · подвал')
   const waiting = executor(store, 'api · тесты', 5)
   const idle = executor(store, 'api · простой')
-  const assistant = sessionAsking(store, 'ждёт исполнителя', '', {})
+  const assistant = sessionAsking(store, 'Разбор почты', '', { threadId: 6 })
   store.updateSession(assistant.id, { turn_status: '' })
   const asking = sessionAsking(store, 'Черновики', 'выложить?')
   const states = new Map([
     [young.id, { running: true, queued: false, since: NOW - 5.5 * 60_000 }],
     [old.id, { running: true, queued: false, since: NOW - 42 * 60_000 }],
     [waiting.id, { running: false, queued: true }],
-    [assistant.id, { running: true, queued: false, since: NOW - 60_000 }],
+    [
+      assistant.id,
+      { running: true, queued: false, since: NOW - 60_000, asking: true },
+    ],
   ])
   const text = summary({
     sessions: [
@@ -265,9 +272,50 @@ test('the work block lists running executors with minutes, then queued ones, aft
         'В работе:',
         '1. «blog · подвал», 42 мин',
         '2. [blog · шапка](https://t.me/bot/4), 5 мин',
-        '3. [api · тесты](https://t.me/bot/5), в очереди',
+        '3. [Разбор почты](https://t.me/bot/6), 1 мин, ждёт подтверждения',
+        '4. [api · тесты](https://t.me/bot/5), в очереди',
       ].join('\n'),
     ].join('\n\n'),
+  )
+})
+
+test('the work block leaves out the sessions that make a summary, the asking one included', () => {
+  const store = new Store(':memory:')
+  const work = executor(store, 'blog · шапка')
+  const self = sessionAsking(store, 'Сводка', '')
+  const command = sessionAsking(store, '/status', '')
+  store.updateSession(command.id, { last_request: STATUS_REQUEST })
+  for (const row of [self, command])
+    store.updateSession(row.id, { turn_status: '' })
+  const daily = task(
+    'Утренняя сводка',
+    'run: scheduled\nat: 2026-12-19T08:00',
+    {
+      description:
+        'Сводка по скиллу `status`.\n\n```assistant\nrun: scheduled\n```',
+    },
+  )
+  const scheduledRun = store.createSession({
+    kind: 'assistant',
+    cwd: '/h',
+    title: 'Утренняя сводка',
+    taskId: daily.id,
+  })
+  const rows = [work.id, self.id, command.id, scheduledRun.id].map(id => {
+    const row = store.getSession(id)
+    assert.ok(row)
+    return row
+  })
+  assert.equal(
+    needs(
+      summary({
+        sessions: rows,
+        tasks: [daily],
+        self,
+        work: () => ({ running: true, queued: false }),
+      }),
+    ),
+    'В работе:\n1. «blog · шапка»',
   )
 })
 

@@ -11,9 +11,9 @@ import { wallClock, zonedToEpoch } from './time.ts'
 
 /**
  * The part of the status summary the gateway computes on its own, without a model: the date,
- * the questions sessions wait an answer to, the executors at work, the next scheduled tasks and the line of the weekly
- * limit. `/status` sends it at once, and the `status` skill takes the same text through a tool,
- * so that both tell the same numbers.
+ * the questions sessions wait an answer to, the sessions at work, the next scheduled tasks and
+ * the line of the weekly limit. `/status` sends it at once, and the `status` skill takes the same
+ * text through a tool, so that both tell the same numbers.
  */
 
 const MINUTE = 60_000
@@ -32,6 +32,13 @@ const CLOSED_STATES = new Set(['completed', 'canceled'])
 /** A task that makes the summary itself names its skill this way; the summary does not list it. */
 const SUMMARY_TASK = '`status`'
 
+/**
+ * What `/status` hands to the assistant. The gateway sends the part it computes itself at the
+ * same moment, so the assistant makes only what needs a model.
+ */
+export const STATUS_REQUEST =
+  'The owner sent the /status command. The gateway has already sent the part it computes itself (date, questions of sessions, schedule, limit). Make only the part that needs you, following the `status` skill in its /status mode.'
+
 export interface QuickSummaryInput {
   now: number
   timezone: string
@@ -47,13 +54,21 @@ export interface QuickSummaryInput {
   self?: SessionRow
   /** Link to the Telegram thread of a session, when the transport can build one. */
   threadLink?: (threadId: number) => string | undefined
-  /** What a session does right now; `since` is when its running turn began, when known. */
+  /**
+   * What a session does right now; `since` is when its running turn began, when known, and
+   * `asking` tells a turn that waits for the owner's confirmation.
+   */
   work?: (session: SessionRow) => {
     running: boolean
     queued: boolean
     since?: number
+    asking?: boolean
   }
 }
+
+/** Whole minutes from `from` to `to`, never below zero. */
+const minutesBetween = (from: number, to: number) =>
+  Math.max(0, Math.floor((to - from) / MINUTE))
 
 const numbered = (items: string[]) =>
   items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
@@ -74,13 +89,28 @@ function dateLine(now: number, timezone: string, language: string): string {
 }
 
 /** A link to the thread of a session, or its title in guillemets when there is no link. */
-function threadName(session: SessionRow, input: QuickSummaryInput): string {
+export function threadName(
+  session: SessionRow,
+  input: Pick<QuickSummaryInput, 'threadLink'>,
+): string {
   const title = session.title || t('session.untitled')
   const link =
     session.thread_id === null
       ? undefined
       : input.threadLink?.(session.thread_id)
   return link ? `[${title}](${link})` : t('summary.thread', { title })
+}
+
+/**
+ * Whether a session makes a status summary: one `/status` opened, or the run of a task of the
+ * `status` skill. Its turn is the summary being made, not work to report in it.
+ */
+export function makesSummary(session: SessionRow, tasks: TaskRow[]): boolean {
+  if (session.last_request === STATUS_REQUEST) return true
+  const task = session.task_id
+    ? tasks.find(row => row.id === session.task_id)
+    : undefined
+  return task?.description.includes(SUMMARY_TASK) === true
 }
 
 /**
@@ -112,14 +142,17 @@ function questions(input: QuickSummaryInput): string[] {
 }
 
 /**
- * Executors at work: the running ones with how long their turn has gone on, then the ones that
- * wait for a free slot. Sessions of the assistant are left out: they only wait for an executor.
+ * Sessions at work: the running ones with how long their turn has gone on, then the executors
+ * that wait for a free slot. Sessions that make a summary are left out, the one asking included.
  */
 function working(input: QuickSummaryInput): string[] {
   const { work } = input
   if (!work) return []
   const states = input.sessions
-    .filter(session => session.kind === 'executor')
+    .filter(
+      session =>
+        session.id !== input.self?.id && !makesSummary(session, input.tasks),
+    )
     .map(session => ({ session, state: work(session) }))
   const running = states
     .filter(({ state }) => state.running)
@@ -127,13 +160,15 @@ function working(input: QuickSummaryInput): string[] {
       (a, b) => (a.state.since ?? Infinity) - (b.state.since ?? Infinity),
     )
     .map(({ session, state }) => {
-      const thread = threadName(session, input)
-      if (state.since === undefined) return thread
-      const minutes = Math.max(
-        0,
-        Math.floor((input.now - state.since) / MINUTE),
-      )
-      return `${thread}, ${t('summary.minutes', { minutes })}`
+      const parts = [threadName(session, input)]
+      if (state.since !== undefined)
+        parts.push(
+          t('summary.minutes', {
+            minutes: minutesBetween(state.since, input.now),
+          }),
+        )
+      if (state.asking) parts.push(t('summary.asking'))
+      return parts.join(', ')
     })
   const queued = states
     .filter(({ state }) => !state.running && state.queued)

@@ -10,12 +10,12 @@ import { Limits } from '../src/limits.ts'
 import { createRealm, Realms } from '../src/realms.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
+import { STATUS_REQUEST } from '../src/summary.ts'
 import {
   attachHandlers,
   CLEANUP_REQUEST,
   createBot,
   DEPLOY_PREFIX,
-  STATUS_REQUEST,
   threadEvent,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
