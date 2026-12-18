@@ -30,7 +30,7 @@
   "command.pin": "Не удалять эту сессию по сроку",
   "command.delete": "Удалить эту сессию вместе с темой",
   "command.cleanup": "Почистить сессии: удалить завершённые, показать вопросы и сомнительные",
-  "command.status": "Что выполняется и сколько лимита использовано",
+  "command.status": "Сводка: что нужно от вас, GitHub, почта, расписание и лимит",
 
   "stop.stopping": "Останавливаю.",
   "stop.idle": "Сейчас в этой теме ничего не выполняется.",
@@ -49,6 +49,7 @@
   "deploy.refused": "Ошибка выкладки проекта {project} — {reason}",
   "deploy.failed": "Выкладка проекта {project} завершилась с кодом {code}.",
   "cleanup.notAssistant": "Чистку сессий делает ассистент: отправьте `/cleanup` в общей ленте или в теме ассистента.",
+  "status.notAssistant": "Почту и GitHub для сводки проверяет ассистент: отправьте `/status` в общей ленте или в теме ассистента.",
 
   "new.notProject": "Команда `/new` открывает ещё одну сессию проекта и работает в теме проекта. Чтобы начать обычную сессию, просто напишите сообщение в общей ленте.",
   "new.prompt": "Новая сессия проекта {project}. Напишите задачу.",
@@ -66,17 +67,16 @@
   "sessions.expires": "удалится {date}",
   "sessions.headless": "Фоновых сессий без темы: {count}.",
 
-  "status.title": "Состояние",
-  "status.running": "выполняется: {title}",
-  "status.idle": "сейчас ничего не выполняется",
-  "status.queue": "в очереди исполнителей: {count}",
+  "summary.needs": "Нужно от тебя:",
+  "summary.schedule": "По расписанию:",
+  "summary.limitDays": "осталось {percent}% лимита на {days} {unit}",
+  "summary.limitUntil": "осталось {percent}% лимита до {time}",
+  "summary.day": "день",
+  "summary.daysFew": "дня",
+  "summary.daysMany": "дней",
+  "summary.idleRun": "; idle-задачи ({count}) шлюз запустит",
+  "summary.idleWait": "; idle-задачи ({count}) ждут свободного лимита",
 
-  "limits.title": "Лимиты подписки",
-  "limits.fiveHour": "5-часовое окно",
-  "limits.week": "неделя",
-  "limits.used": "{label}: {percent}%",
-  "limits.usedUntil": "{label}: {percent}%, сброс {time}",
-  "limits.unknown": "{label}: нет данных",
   "limits.backgroundPaused": "Лимит подписки близок к порогу: фоновые задачи ({count}) ждут сброса окна. Ваши собственные сообщения обрабатываются как обычно.",
 
   "stranger.title": "⚠️ Боту написал неизвестный аккаунт",

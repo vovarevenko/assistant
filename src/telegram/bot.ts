@@ -46,6 +46,13 @@ export const DEPLOY_PREFIX = 'dp'
 export const CLEANUP_REQUEST =
   'The owner sent the /cleanup command: clean up the open sessions following the `cleanup` skill.'
 
+/**
+ * What `/status` hands to the assistant. The gateway sends the part it computes itself at the
+ * same moment, so the assistant makes only what needs a model.
+ */
+export const STATUS_REQUEST =
+  'The owner sent the /status command. The gateway has already sent the part it computes itself (date, questions of sessions, schedule, limit). Make only the part that needs you, following the `status` skill in its /status mode.'
+
 /** The command menu. Built on demand: the language of the texts is chosen at startup. */
 function commandMenu(): { command: string; description: string }[] {
   return COMMANDS.map(command => ({
@@ -445,7 +452,6 @@ export function attachHandlers(
     return answer(ctx, `${t('help.intro')}\n\n${menu}`)
   })
   bot.command('sessions', ctx => answer(ctx, sessions.describe(ctx.chat.id)))
-  bot.command('status', ctx => answer(ctx, sessions.status(ctx.chat.id)))
   bot.command('stop', async ctx => {
     const message = ref(ctx)
     if (!message) return
@@ -478,6 +484,7 @@ export function attachHandlers(
     return undefined
   })
 
+  // Skills of the assistant are not loaded in a project thread: there an executor works.
   bot.command('cleanup', async ctx => {
     const message = ref(ctx)
     if (!message) return undefined
@@ -487,6 +494,19 @@ export function attachHandlers(
     }
     await sessions.receive({ ...message, text: CLEANUP_REQUEST })
     return undefined
+  })
+  // Two answers: the assistant starts on mail and GitHub at once, while the gateway sends what it
+  // knows itself. Started first, the turn of the assistant decides how the session ends.
+  bot.command('status', async ctx => {
+    const message = ref(ctx)
+    if (!message) return undefined
+    const quick = sessions.quickSummary({ chatId: message.chatId })
+    const current = sessions.sessionOf(message)
+    if (current && current.kind !== 'assistant') {
+      return answer(ctx, `${quick}\n\n${t('status.notAssistant')}`)
+    }
+    await sessions.receive({ ...message, text: STATUS_REQUEST })
+    return answer(ctx, quick)
   })
 
   // Polling handles updates one by one, so a deploy waiting for its confirmation button

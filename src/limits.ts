@@ -19,7 +19,7 @@ const WEEK_HOURS = 168
 /** A reading older than this says nothing about the window any more. */
 const STALE_MS = 6 * 3_600_000
 
-type LimitsPolicy = Config['limits']
+export type LimitsPolicy = Config['limits']
 
 function fresh(
   window: UsageWindow | undefined,

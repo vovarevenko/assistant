@@ -470,6 +470,16 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
     assistantStatusTool(deps, session),
 
     tool(
+      'status_summary',
+      'The part of the status summary the gateway computes itself, as /status sends it: the date, questions of sessions, the next scheduled tasks and the line of the weekly limit. Ready to paste; your own session is left out.',
+      {},
+      reply(async () => {
+        await deps.tasks?.sync()
+        return sessions.quickSummary({ self: session })
+      }),
+    ),
+
+    tool(
       'journal_add',
       'Append one line to the journal. The gateway adds the date and time.',
       { text: z.string().min(1).max(500) },

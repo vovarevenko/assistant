@@ -1,0 +1,173 @@
+import {
+  currentReading,
+  type LimitsPolicy,
+  type LimitsSnapshot,
+  shouldDrainIdle,
+} from './limits.ts'
+import { parseTask } from './linear/meta.ts'
+import type { SessionRow, TaskRow } from './store.ts'
+import { t } from './texts.ts'
+import { wallClock, zonedToEpoch } from './time.ts'
+
+/**
+ * The part of the status summary the gateway computes on its own, without a model: the date,
+ * the questions sessions wait an answer to, the next scheduled tasks and the line of the weekly
+ * limit. `/status` sends it at once, and the `status` skill takes the same text through a tool,
+ * so that both tell the same numbers.
+ */
+
+const HOUR = 3_600_000
+const WEEK_HOURS = 7 * 24
+/** How many scheduled tasks the summary lists. */
+export const SCHEDULE_SIZE = 5
+/** Weekly use within this many points of the elapsed share of the week counts as an even pace. */
+const EVEN_PACE_POINTS = 5
+const CLOSED_STATES = new Set(['completed', 'canceled'])
+/** A task that makes the summary itself names its skill this way; the summary does not list it. */
+const SUMMARY_TASK = '`status`'
+
+export interface QuickSummaryInput {
+  now: number
+  timezone: string
+  /** Language of the owner, for the names of months and weekdays. */
+  language: string
+  /** Sessions of the realm. */
+  sessions: SessionRow[]
+  /** Cached tracker tasks of the realm. */
+  tasks: TaskRow[]
+  limits: LimitsSnapshot
+  policy: LimitsPolicy
+  /** The session that asks: its own question and task are not news to it. */
+  self?: SessionRow
+}
+
+const numbered = (items: string[]) =>
+  items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
+
+const pad = (value: number) => String(value).padStart(2, '0')
+
+function dateLine(now: number, timezone: string, language: string): string {
+  const day = new Intl.DateTimeFormat(language, {
+    day: 'numeric',
+    month: 'long',
+    timeZone: timezone,
+  }).format(now)
+  const weekday = new Intl.DateTimeFormat(language, {
+    weekday: 'long',
+    timeZone: timezone,
+  }).format(now)
+  return `${day}, ${weekday}`
+}
+
+/** Sessions whose last turn asked the owner something, with the question. */
+function questions(input: QuickSummaryInput): string[] {
+  return input.sessions
+    .filter(
+      session =>
+        session.turn_status === 'question' && session.id !== input.self?.id,
+    )
+    .map(session =>
+      session.turn_note
+        ? `${session.title}: ${session.turn_note}`
+        : session.title,
+    )
+}
+
+const isOpen = (task: TaskRow) => !CLOSED_STATES.has(task.state_type)
+
+/** The nearest runs of scheduled tasks, each task once, without the summary itself. */
+function schedule(input: QuickSummaryInput): string[] {
+  const { now, timezone, language } = input
+  const weekday = new Intl.DateTimeFormat(language, {
+    weekday: 'short',
+    timeZone: timezone,
+  })
+  return input.tasks
+    .filter(
+      task =>
+        isOpen(task) &&
+        task.id !== input.self?.task_id &&
+        !task.description.includes(SUMMARY_TASK),
+    )
+    .flatMap(task => {
+      const { meta } = parseTask(task.description)
+      const at =
+        meta.run === 'scheduled' && meta.at
+          ? zonedToEpoch(meta.at, timezone)
+          : undefined
+      return at !== undefined && at >= now ? [{ at, title: task.title }] : []
+    })
+    .toSorted((a, b) => a.at - b.at)
+    .slice(0, SCHEDULE_SIZE)
+    .map(({ at, title }) => {
+      const w = wallClock(at, timezone)
+      const day = weekday.format(at).replace(/\.$/, '')
+      return `${day} ${pad(w.day)}.${pad(w.month)}, ${pad(w.hour)}:${pad(w.minute)} — ${title}`
+    })
+}
+
+/**
+ * The weekly limit in one line: a circle by the pace of the week, what is left and for how long,
+ * and whether the gateway starts the open idle tasks. Empty without a fresh weekly reading.
+ */
+export function limitLine(input: QuickSummaryInput): string {
+  const { now, timezone, language } = input
+  const week = currentReading(input.limits.sevenDay, now)
+  if (week?.resetsAt === undefined) return ''
+  const used = week.utilization
+  const hoursLeft = Math.max(0, (week.resetsAt - now) / HOUR)
+  const elapsed = 100 * (1 - Math.min(hoursLeft, WEEK_HOURS) / WEEK_HOURS)
+  const circle =
+    used < elapsed - EVEN_PACE_POINTS
+      ? '🟢'
+      : used <= elapsed + EVEN_PACE_POINTS
+        ? '🟡'
+        : '🔴'
+  const percent = Math.max(0, 100 - Math.round(used))
+  let line: string
+  if (hoursLeft <= 24) {
+    const w = wallClock(week.resetsAt, timezone)
+    line = t('summary.limitUntil', {
+      percent,
+      time: `${pad(w.hour)}:${pad(w.minute)}`,
+    })
+  } else {
+    const days = Math.floor(hoursLeft / 24)
+    const form = new Intl.PluralRules(language).select(days)
+    line = t('summary.limitDays', {
+      percent,
+      days,
+      unit: t(
+        form === 'one'
+          ? 'summary.day'
+          : form === 'few'
+            ? 'summary.daysFew'
+            : 'summary.daysMany',
+      ),
+    })
+  }
+  const idle = input.tasks.filter(
+    task => isOpen(task) && parseTask(task.description).meta.run === 'idle',
+  ).length
+  if (idle > 0) {
+    line += shouldDrainIdle(input.limits, input.policy, now)
+      ? t('summary.idleRun', { count: idle })
+      : t('summary.idleWait', { count: idle })
+  }
+  return `${circle} ${line}`
+}
+
+/** The date and the blocks the gateway knows, in the order and form of the summary. */
+export function quickSummary(input: QuickSummaryInput): string {
+  const asked = questions(input)
+  const planned = schedule(input)
+  const limit = limitLine(input)
+  const blocks = [
+    asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
+    planned.length > 0 ? `${t('summary.schedule')}\n${numbered(planned)}` : '',
+    limit,
+  ].filter(Boolean)
+  return [dateLine(input.now, input.timezone, input.language), ...blocks].join(
+    '\n\n',
+  )
+}

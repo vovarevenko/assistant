@@ -41,13 +41,14 @@ import {
   whyUnfollowed,
   within,
 } from '../files.ts'
-import { currentReading, type Limits } from '../limits.ts'
+import type { Limits } from '../limits.ts'
 import { logger } from '../log.ts'
 import { programPlaceOf, programPlaces } from '../programs.ts'
 import { folderPath, type ProjectCard } from '../projects.ts'
 import { quoteExcerpt, reactionInput } from '../reactions.ts'
 import type { Realm, Realms } from '../realms.ts'
 import type { SessionRow, Store } from '../store.ts'
+import { quickSummary } from '../summary.ts'
 import { t } from '../texts.ts'
 import { formatZoned } from '../time.ts'
 import type {
@@ -2061,47 +2062,28 @@ export class Sessions {
   }
 
   /**
-   * What is running in the realm of a chat and how much of the subscription is used. The
-   * subscription and the queue of executors are shared by all realms.
+   * The part of the status summary the gateway knows at once, for the realm of a chat or of a
+   * session. A session asking for it does not hear of its own question and task.
    */
-  status(chatId: number): string {
-    const realm = this.realmOfChat(chatId)
-    const running = this.store
-      .listSessions(realm.key)
-      .filter(session => session.status === 'running')
-    const limits = this.limits.current()
-    const timezone = realm.config.owner.timezone
-    const now = Date.now()
-    const window = (label: string, stored: typeof limits.fiveHour) => {
-      // A stale reading, or one taken before the window reset, says nothing about it now.
-      const value = currentReading(stored, now)
-      if (!value) return `- ${t('limits.unknown', { label })}`
-      const percent = Math.round(value.utilization)
-      return value.resetsAt
-        ? `- ${t('limits.usedUntil', { label, percent, time: formatZoned(value.resetsAt, timezone) })}`
-        : `- ${t('limits.used', { label, percent })}`
-    }
-    return [
-      `**${t('status.title')}**`,
-      '',
-      running.length > 0
-        ? running
-            .map(
-              session => `- ${t('status.running', { title: session.title })}`,
-            )
-            .join('\n')
-        : `- ${t('status.idle')}`,
-      this.waiting.length > 0
-        ? `- ${t('status.queue', { count: this.waiting.length })}`
-        : '',
-      '',
-      `**${t('limits.title')}**`,
-      '',
-      window(t('limits.fiveHour'), limits.fiveHour),
-      window(t('limits.week'), limits.sevenDay),
-    ]
-      .filter((line, index, all) => line !== '' || all[index - 1] !== '')
-      .join('\n')
+  quickSummary(
+    where: { chatId: number } | { self: SessionRow },
+    now: number = Date.now(),
+  ): string {
+    const realm =
+      'self' in where
+        ? this.realmByKey(where.self.realm)
+        : this.realmOfChat(where.chatId)
+    const { config } = realm
+    return quickSummary({
+      now,
+      timezone: config.owner.timezone,
+      language: config.assistant.language,
+      sessions: this.store.listSessions(realm.key),
+      tasks: this.store.listTasks(realm.key),
+      limits: this.limits.current(),
+      policy: config.limits,
+      self: 'self' in where ? where.self : undefined,
+    })
   }
 
   /**

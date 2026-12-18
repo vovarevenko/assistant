@@ -896,7 +896,11 @@ test('a session is listed, found and described in its realm alone', async () => 
     threadId: 1,
     title: 'Other talk',
   })
-  store.updateSession(ofMain.id, { status: 'running' })
+  store.updateSession(ofMain.id, {
+    status: 'running',
+    turn_status: 'question',
+    turn_note: 'which one?',
+  })
 
   assert.deepEqual(
     sessions.list('2').map(session => session.id),
@@ -906,12 +910,12 @@ test('a session is listed, found and described in its realm alone', async () => 
   assert.throws(() => sessions.resolve(ofMain.id, '2'), SessionError)
   for (const text of [
     sessions.describe(OTHER_REALM_ID),
-    sessions.status(OTHER_REALM_ID),
+    sessions.quickSummary({ chatId: OTHER_REALM_ID }),
   ]) {
     assert.ok(!text.includes('Main talk'), text)
   }
   assert.ok(sessions.describe(OTHER_REALM_ID).includes('Other talk'))
-  assert.ok(sessions.status(PRIMARY_ID).includes('Main talk'))
+  assert.ok(sessions.quickSummary({ chatId: PRIMARY_ID }).includes('Main talk'))
 })
 
 test('an executor works in the realm of the session that started it', async () => {

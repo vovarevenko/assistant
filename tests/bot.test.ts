@@ -15,6 +15,7 @@ import {
   CLEANUP_REQUEST,
   createBot,
   DEPLOY_PREFIX,
+  STATUS_REQUEST,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
 import {
@@ -215,15 +216,13 @@ test('a restart is reported to a session only when a deploy from that session ca
   )
 })
 
-/** `/cleanup` from the primary account, in a thread when one is given. */
-function cleanupCommand(threadId?: number): Update {
-  const update = message(
-    PRIMARY_ID,
-    { id: PRIMARY_ID, type: 'private' },
-    '/cleanup',
-  )
+/** A command from the primary account, in a thread when one is given. */
+function command(text: string, threadId?: number): Update {
+  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, text)
   if (update.message) {
-    update.message.entities = [{ type: 'bot_command', offset: 0, length: 8 }]
+    update.message.entities = [
+      { type: 'bot_command', offset: 0, length: text.length },
+    ]
     if (threadId !== undefined) update.message.message_thread_id = threadId
   }
   return update
@@ -281,16 +280,55 @@ test('/cleanup reaches the assistant rephrased, and is refused in a project thre
     chatId: PRIMARY_ID,
     threadId: 9,
   })
-  await bot.handleUpdate(cleanupCommand())
+  await bot.handleUpdate(command('/cleanup'))
   assert.deepEqual(received, [CLEANUP_REQUEST])
   assert.ok(
     !CLEANUP_REQUEST.startsWith('/'),
     'a leading slash would make Claude Code take it for a command',
   )
 
-  await bot.handleUpdate(cleanupCommand(9))
+  await bot.handleUpdate(command('/cleanup', 9))
   assert.equal(received.length, 1)
   assert.equal(transport.sent.at(-1)?.markdown, t('cleanup.notAssistant'))
+})
+
+test('/status answers what the gateway knows and starts the assistant on the rest', async () => {
+  const { bot, store, transport, received } = await receivingBot()
+  store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    chatId: PRIMARY_ID,
+    threadId: 9,
+    title: 'blog · header',
+  })
+  const asking = store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    chatId: PRIMARY_ID,
+    threadId: 10,
+    title: 'blog · footer',
+  })
+  store.updateSession(asking.id, {
+    turn_status: 'question',
+    turn_note: 'which footer?',
+  })
+
+  await bot.handleUpdate(command('/status'))
+  assert.deepEqual(received, [STATUS_REQUEST])
+  assert.ok(!STATUS_REQUEST.startsWith('/'))
+  assert.ok(STATUS_REQUEST.includes('`status` skill'), 'it names the skill')
+  const quick = transport.sent.at(-1)?.markdown ?? ''
+  assert.ok(quick.includes(t('summary.needs')))
+  assert.ok(quick.includes('blog · footer: which footer?'))
+
+  // A project thread has no assistant to look at mail: the quick part comes with a pointer.
+  await bot.handleUpdate(command('/status', 9))
+  assert.equal(received.length, 1)
+  const answer = transport.sent.at(-1)?.markdown ?? ''
+  assert.ok(answer.includes('which footer?'))
+  assert.ok(answer.endsWith(t('status.notAssistant')))
 })
 
 /** The primary account forwards a message that has the given origin. */
@@ -833,11 +871,11 @@ test('/deploy without a project in a new thread waits there for the choice', asy
 
 test('other commands in a new thread make it a session too, and leave the state of an agent alone', async () => {
   const { bot, store, transport, sessions } = await deployFixture()
-  await bot.handleUpdate(deployCommand('/status', 50))
-  const status = store.findSessionByThread(PRIMARY_ID, 50)
-  assert.ok(status, 'the thread of /status is a session')
-  assert.equal(status.turn_status, 'done')
-  assert.equal(status.last_request, '/status')
+  await bot.handleUpdate(deployCommand('/sessions', 50))
+  const listed = store.findSessionByThread(PRIMARY_ID, 50)
+  assert.ok(listed, 'the thread of /sessions is a session')
+  assert.equal(listed.turn_status, 'done')
+  assert.equal(listed.last_request, '/sessions')
 
   // In a chat without threads the answer goes to the chat, and there is no thread to keep.
   await bot.handleUpdate(deployCommand('/help'))
@@ -855,7 +893,7 @@ test('other commands in a new thread make it a session too, and leave the state 
     chatId: PRIMARY_ID,
     threadId: 70,
   })
-  await bot.handleUpdate(deployCommand('/status', 70))
+  await bot.handleUpdate(deployCommand('/sessions', 70))
   const kept = store.getSession(agent.id)
   assert.equal(kept?.last_turn, '')
   assert.equal(kept.last_text, '')
