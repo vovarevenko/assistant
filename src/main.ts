@@ -11,6 +11,7 @@ import {
   short,
 } from './announce.ts'
 import { type Config, ConfigError, loadConfigs } from './config.ts'
+import { Events, startEvents } from './events.ts'
 import { startHttp } from './http.ts'
 import { Limits } from './limits.ts'
 import { linearUrl } from './linear/paths.ts'
@@ -218,6 +219,26 @@ async function main(): Promise<void> {
     ),
   )
 
+  // Local programs wake the assistant of their realm with events left in its events folder. A
+  // batch the restart lost before its turn began is handed out again first.
+  const events = realms.all.map(
+    realm =>
+      new Events({
+        realm: realm.key,
+        workspace: realm.config.paths.workspace,
+        chatId: realm.config.telegram.primaryUserId,
+        timezone: realm.config.owner.timezone,
+        store,
+        sessions,
+      }),
+  )
+  let eventsWatch: ReturnType<typeof startEvents> | undefined
+  sessions.onTurnEnd(async (session, outcome) => {
+    const own = events.find(candidate => candidate.realm === session.realm)
+    await own?.onTurnEnd(session, outcome)
+    eventsWatch?.nudge()
+  })
+
   // A stop is graceful: the gateway starts no new turn, keeps answering the owner (buttons,
   // stops), and waits for the running turns at work to end. A turn that waits for the owner's
   // confirmation or for the deploy that stops the gateway is not waited for. What is still running
@@ -252,6 +273,7 @@ async function main(): Promise<void> {
     phase = 'draining'
     stopScheduler()
     stopOutboxes()
+    eventsWatch?.stop()
     sessions.beginStop()
     const waitMs = config.sessions.drainSeconds * 1000
     log.info('shutting down: waiting for the running turns', {
@@ -304,6 +326,8 @@ async function main(): Promise<void> {
   // A restart for any other reason must not be mistaken for the end of a deploy, and a deploy
   // the restart cut short in another realm has nothing left to report to.
   sessions.forgetDeploys()
+  for (const own of events) own.recover()
+  if (!sessions.isStopping) eventsWatch = startEvents(events)
   // Every realm hears of the restart in its background thread, whether or not a deploy session
   // heard of it too. The changelog takes a model request: the bot does not wait for it.
   const current = await headRevision(config.rootDir)

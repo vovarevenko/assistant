@@ -176,7 +176,7 @@ export interface SessionActivity {
 }
 
 /** Opens every input the gateway writes on its own behalf, so the model does not take it for the owner's words. */
-const GATEWAY_EVENT = '[Gateway event, not a message from the owner]'
+export const GATEWAY_EVENT = '[Gateway event, not a message from the owner]'
 
 function reasonOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
