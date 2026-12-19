@@ -163,6 +163,47 @@ test('links of the work block stay links', async () => {
   assert.equal(covered(call.text, link), 'blog · шапка')
 })
 
+test('a numbered list that goes on from an earlier block keeps its numbers and lines', async () => {
+  const calls: Call[] = []
+  const markdown = [
+    'Нужно от тебя:',
+    '1. Renfe: сменить пароль.',
+    '2. [Почему не пришла сводка](https://t.me/example_bot/41): вопрос?',
+    '',
+    'В работе:',
+    '3. [blog · шапка](https://t.me/example_bot/45), 27 мин',
+    '',
+    'Расписание:',
+    '4. 🗓️ сегодня (сб) 17:00 — Call with Denis',
+    '16. 🫵 пт 10:00 — Медиа: Савельев',
+    '',
+    'Прочее:',
+    '17. GitHub: упал Rebuild',
+  ].join('\n')
+  await new TelegramTransport(recorder(calls)).send(TARGET, markdown)
+  const [call] = calls
+  assert.ok(call)
+  assert.equal(
+    call.text,
+    [
+      'Нужно от тебя:',
+      '1. Renfe: сменить пароль.',
+      '2. Почему не пришла сводка: вопрос?',
+      '',
+      'В работе:',
+      '3. blog · шапка, 27 мин',
+      '',
+      'Расписание:',
+      '4. 🗓️ сегодня (сб) 17:00 — Call with Denis',
+      '16. 🫵 пт 10:00 — Медиа: Савельев',
+      '',
+      'Прочее:',
+      '17. GitHub: упал Rebuild',
+    ].join('\n'),
+  )
+  assert.equal(call.other.parse_mode, undefined)
+})
+
 test('inline markup becomes entities, and what is no markup stays text', () => {
   const { text, entities } = formatMarkdown(
     '**жирный** и *курсив*, _тоже_, ~~нет~~, ||тайна||, `код *как есть*`, snake_case_name, 2 * 3 * 4, \\*звёздочки\\*',
