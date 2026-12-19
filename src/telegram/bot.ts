@@ -47,6 +47,16 @@ export const DEPLOY_PREFIX = 'dp'
 export const CLEANUP_REQUEST =
   'The owner sent the /cleanup command: clean up the open sessions following the `cleanup` skill.'
 
+/**
+ * A request of a command to the assistant with what the owner wrote after the command, as in
+ * `/cleanup except the media thread`. Without such a text the request is the same as before.
+ */
+export function withOwnerNote(request: string, note: string): string {
+  return note
+    ? `${request}\n\nThe owner wrote after the command, take it into account:\n${note}`
+    : request
+}
+
 /** The command menu. Built on demand: the language of the texts is chosen at startup. */
 function commandMenu(): { command: string; description: string }[] {
   return COMMANDS.map(command => ({
@@ -421,7 +431,10 @@ export class ReactionEmoji {
   }
 }
 
-/** The text after a command, as in `/new fix the footer`. */
+/**
+ * The text after a command, as in `/new fix the footer`. grammY drops the name of the bot in
+ * `/new@bot fix` and the line break of a text that starts on the next line.
+ */
 function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
 }
@@ -508,7 +521,10 @@ export function attachHandlers(
     if (current && current.kind !== 'assistant') {
       return answer(ctx, t('cleanup.notAssistant'))
     }
-    await sessions.receive({ ...message, text: CLEANUP_REQUEST })
+    await sessions.receive({
+      ...message,
+      text: withOwnerNote(CLEANUP_REQUEST, commandText(ctx)),
+    })
     return undefined
   })
   // One answer: the assistant makes the whole summary by its skill, the gateway's part included.
@@ -519,7 +535,12 @@ export function attachHandlers(
     if (current && current.kind !== 'assistant') {
       return answer(ctx, t('status.notAssistant'))
     }
-    await sessions.receive({ ...message, text: STATUS_REQUEST })
+    // What the owner adds, as in `/status mail only`, is for the skill: the quick part the
+    // gateway counts is the same either way.
+    await sessions.receive({
+      ...message,
+      text: withOwnerNote(STATUS_REQUEST, commandText(ctx)),
+    })
     return undefined
   })
 

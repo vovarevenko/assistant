@@ -49,7 +49,7 @@ function asksSummary(task: TaskRow): boolean {
 
 /**
  * What `/status` hands to the assistant: the whole summary, in one message, is the skill's. A
- * session whose last request is this one makes a summary (see `makesSummary`).
+ * session whose last request starts with this one makes a summary (see `makesSummary`).
  */
 export const STATUS_REQUEST =
   'The owner sent the /status command. Make the summary by the `status` skill.'
@@ -137,7 +137,8 @@ export function threadName(
  * `status` skill. Its turn is the summary being made, not work to report in it.
  */
 export function makesSummary(session: SessionRow, tasks: TaskRow[]): boolean {
-  if (session.last_request === STATUS_REQUEST) return true
+  // `/status` may come with a note of the owner after the request.
+  if (session.last_request.startsWith(STATUS_REQUEST)) return true
   const task = session.task_id
     ? tasks.find(row => row.id === session.task_id)
     : undefined

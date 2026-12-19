@@ -17,6 +17,7 @@ import {
   createBot,
   DEPLOY_PREFIX,
   threadEvent,
+  withOwnerNote,
 } from '../src/telegram/bot.ts'
 import { t } from '../src/texts.ts'
 import {
@@ -221,9 +222,9 @@ test('a restart is reported to a session only when a deploy from that session ca
 function command(text: string, threadId?: number): Update {
   const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, text)
   if (update.message) {
-    update.message.entities = [
-      { type: 'bot_command', offset: 0, length: text.length },
-    ]
+    // The entity covers the command alone, as `/cleanup@bot`, not the text after it.
+    const length = /^\S+/.exec(text)?.[0].length ?? 0
+    update.message.entities = [{ type: 'bot_command', offset: 0, length }]
     if (threadId !== undefined) update.message.message_thread_id = threadId
   }
   return update
@@ -319,6 +320,43 @@ test('/status starts the assistant on the whole summary, and is refused in a pro
   await bot.handleUpdate(command('/status', 9))
   assert.equal(received.length, 1)
   assert.equal(transport.sent.at(-1)?.markdown, t('status.notAssistant'))
+})
+
+test('the text after /cleanup and /status reaches the assistant as a note of the owner', async () => {
+  const { bot, store, transport, received } = await receivingBot()
+  store.createSession({
+    kind: 'executor',
+    project: 'blog',
+    cwd: '/w/blog',
+    chatId: PRIMARY_ID,
+    threadId: 9,
+  })
+
+  await bot.handleUpdate(command('/cleanup кроме темы про медиа'))
+  await bot.handleUpdate(
+    command('/cleanup@test_bot\nтолько исполнителей\nи без закреплённых'),
+  )
+  await bot.handleUpdate(command('/status только почта'))
+  await bot.handleUpdate(command('/status   '))
+  assert.deepEqual(received, [
+    withOwnerNote(CLEANUP_REQUEST, 'кроме темы про медиа'),
+    withOwnerNote(CLEANUP_REQUEST, 'только исполнителей\nи без закреплённых'),
+    withOwnerNote(STATUS_REQUEST, 'только почта'),
+    STATUS_REQUEST,
+  ])
+  const [note = ''] = received
+  assert.ok(note.startsWith(CLEANUP_REQUEST), 'the request comes first')
+  assert.ok(note.endsWith('кроме темы про медиа'))
+
+  // A project thread refuses the command with a note as it does without one.
+  await bot.handleUpdate(command('/status только почта', 9))
+  assert.equal(received.length, 4)
+  assert.equal(transport.sent.at(-1)?.markdown, t('status.notAssistant'))
+})
+
+test('an empty note leaves the request of a command as it was', () => {
+  assert.equal(withOwnerNote(CLEANUP_REQUEST, ''), CLEANUP_REQUEST)
+  assert.equal(withOwnerNote(STATUS_REQUEST, ''), STATUS_REQUEST)
 })
 
 /** The primary account forwards a message that has the given origin. */

@@ -487,7 +487,10 @@ test('the work block leaves out the sessions that make a summary, the asking one
   const work = executor(store, 'blog · шапка')
   const self = sessionAsking(store, 'Сводка', '')
   const command = sessionAsking(store, '/status', '')
-  store.updateSession(command.id, { last_request: STATUS_REQUEST })
+  // `/status` with a note of the owner, as the gateway keeps it: on one line.
+  store.updateSession(command.id, {
+    last_request: `${STATUS_REQUEST} The owner wrote after the command, take it into account: только почта`,
+  })
   for (const row of [self, command])
     store.updateSession(row.id, { turn_status: '' })
   const daily = task(
