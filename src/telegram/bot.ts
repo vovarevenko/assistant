@@ -439,6 +439,11 @@ function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
 }
 
+/** The name of the command a message starts with, without the slash and the name of the bot. */
+function commandName(ctx: Context): string {
+  return /^\/([^\s@]+)/.exec(ctx.message?.text ?? '')?.[1] ?? ''
+}
+
 /** Output of a deploy command as a message: fenced, and with no fence of its own inside. */
 function deployOutput(output: string): string {
   const text = output.trim().replaceAll('```', "'''")
@@ -474,13 +479,27 @@ export function attachHandlers(
     if (message) sessions.commandSession(message, ctx.message?.text ?? '')
     await next()
   })
+  // A command that takes no text does not pass over one in silence. One that only shows
+  // something shows it and says the text was left out; one that changes something does not
+  // run, since the text may have narrowed it, as in `/delete only if done`.
+  const showing = (ctx: Context, markdown: string) =>
+    answer(
+      ctx,
+      commandText(ctx)
+        ? `${markdown}\n\n${t('arguments.ignored', { command: commandName(ctx) })}`
+        : markdown,
+    )
+  bot.command(['stop', 'pin', 'delete'], async (ctx, next) => {
+    if (!commandText(ctx)) return next()
+    return answer(ctx, t('arguments.refused', { command: commandName(ctx) }))
+  })
   bot.command(['start', 'help'], ctx => {
     const menu = commandMenu()
       .map(item => `- /${item.command} — ${item.description}`)
       .join('\n')
-    return answer(ctx, `${t('help.intro')}\n\n${menu}`)
+    return showing(ctx, `${t('help.intro')}\n\n${menu}`)
   })
-  bot.command('sessions', ctx => answer(ctx, sessions.describe(ctx.chat.id)))
+  bot.command('sessions', ctx => showing(ctx, sessions.describe(ctx.chat.id)))
   bot.command('stop', async ctx => {
     const message = ref(ctx)
     if (!message) return

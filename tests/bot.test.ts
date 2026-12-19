@@ -545,7 +545,7 @@ function deployCommand(
 ): Update {
   const update = message(from, { id: from, type: 'private' }, text)
   if (update.message) {
-    const length = text.split(' ')[0]?.length ?? 0
+    const length = /^\S+/.exec(text)?.[0].length ?? 0
     update.message.entities = [{ type: 'bot_command', offset: 0, length }]
     if (threadId !== undefined) update.message.message_thread_id = threadId
   }
@@ -926,6 +926,61 @@ test('other commands in a new thread make it a session too, and leave the state 
   assert.equal(kept?.last_turn, '')
   assert.equal(kept.last_text, '')
   assert.equal(kept.last_request, '')
+})
+
+test('a command that takes no text says so: one that shows runs, one that changes does not', async () => {
+  const { bot, store, transport } = await deployFixture()
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: '/w',
+    chatId: PRIMARY_ID,
+    threadId: 80,
+  })
+
+  await bot.handleUpdate(deployCommand('/sessions только открытые', 80))
+  const listed = transport.sent.at(-1)?.markdown ?? ''
+  assert.ok(
+    listed.endsWith(t('arguments.ignored', { command: 'sessions' })),
+    'the list comes with a word that the text was left out',
+  )
+  await bot.handleUpdate(deployCommand('/help@test_bot что это'))
+  assert.ok(
+    transport.sent
+      .at(-1)
+      ?.markdown.endsWith(t('arguments.ignored', { command: 'help' })),
+  )
+  await bot.handleUpdate(deployCommand('/sessions', 80))
+  assert.ok(
+    !transport.sent
+      .at(-1)
+      ?.markdown.includes(t('arguments.ignored', { command: 'sessions' })),
+    'without a text nothing is added',
+  )
+
+  await bot.handleUpdate(deployCommand('/pin на неделю', 80))
+  assert.equal(
+    transport.sent.at(-1)?.markdown,
+    t('arguments.refused', { command: 'pin' }),
+  )
+  assert.equal(store.getSession(session.id)?.pinned, 0)
+
+  await bot.handleUpdate(deployCommand('/delete@test_bot если готово', 80))
+  assert.equal(
+    transport.sent.at(-1)?.markdown,
+    t('arguments.refused', { command: 'delete' }),
+  )
+  assert.ok(!transport.deletedThreads.includes(80))
+  assert.ok(store.getSession(session.id))
+
+  await bot.handleUpdate(deployCommand('/stop\nи начни заново', 80))
+  assert.equal(
+    transport.sent.at(-1)?.markdown,
+    t('arguments.refused', { command: 'stop' }),
+  )
+
+  // Without a text the same commands run.
+  await bot.handleUpdate(deployCommand('/pin', 80))
+  assert.equal(store.getSession(session.id)?.pinned, 1)
 })
 
 /** A photo with a caption that Telegram put into a thread it opened for it. */
