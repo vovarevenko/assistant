@@ -509,7 +509,7 @@ test('a stop waits only for turns at work, not for a confirmation or the deploy 
   assert.match(notice, /не дольше 10 мин/)
 
   const quick = sessions.quickSummary({ chatId: PRIMARY_ID })
-  assert.match(quick, /\d\. Перезапуск ассистента, ждёт 0 мин из 10\n/)
+  assert.match(quick, /• Перезапуск ассистента, ждёт 0 мин из 10\n/)
   assert.match(
     quick,
     /\[Письмо\]\(https:\/\/t\.me\/test_bot\/2\), ждёт подтверждения/,

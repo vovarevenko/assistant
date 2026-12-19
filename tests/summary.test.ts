@@ -113,7 +113,7 @@ test('questions of sessions are listed, except the one of the session that asks'
   const text = summary({ sessions: [drafts, self], self })
   assert.equal(
     text,
-    '18 декабря, пятница\n\nНужно от тебя:\n1. «Черновики»: выложить сейчас?',
+    '18 декабря, пятница\n\nНужно от тебя:\n• «Черновики»: выложить сейчас?',
   )
 })
 
@@ -128,11 +128,11 @@ test('a question is a link to the thread of its session when the transport build
   const bare = sessionAsking(store, 'Без темы', 'как быть?')
   assert.equal(
     needs(summary({ sessions: [drafts, bare], threadLink: link })),
-    'Нужно от тебя:\n1. [Черновики](https://t.me/bot/7): выложить сейчас?\n2. «Без темы»: как быть?',
+    'Нужно от тебя:\n• [Черновики](https://t.me/bot/7): выложить сейчас?\n• «Без темы»: как быть?',
   )
   assert.equal(
     needs(summary({ sessions: [drafts], threadLink: () => undefined })),
-    'Нужно от тебя:\n1. «Черновики»: выложить сейчас?',
+    'Нужно от тебя:\n• «Черновики»: выложить сейчас?',
     'no link, the title in guillemets',
   )
 })
@@ -152,7 +152,7 @@ test('questions of executors that report to someone are not listed', () => {
   ]
   assert.equal(
     needs(summary({ sessions })),
-    'Нужно от тебя:\n1. «тема проекта»: вопрос\n2. «ассистент»: вопрос',
+    'Нужно от тебя:\n• «тема проекта»: вопрос\n• «ассистент»: вопрос',
   )
 })
 
@@ -162,7 +162,7 @@ test('a question older than twelve hours is not listed', () => {
   const stale = sessionAsking(store, 'старый', 'нет?', { hoursAgo: 13 })
   assert.equal(
     needs(summary({ sessions: [fresh, stale] })),
-    'Нужно от тебя:\n1. «свежий»: да?',
+    'Нужно от тебя:\n• «свежий»: да?',
   )
   assert.equal(summary({ sessions: [stale] }), '18 декабря, пятница')
 })
@@ -182,7 +182,7 @@ test('a question the owner has written after is answered, one they wrote within 
   })
   assert.equal(
     needs(summary({ sessions })),
-    'Нужно от тебя:\n1. «Выкладка»: выложить?',
+    'Нужно от тебя:\n• «Выкладка»: выложить?',
   )
 })
 
@@ -364,7 +364,7 @@ test('the limit line is the second line, right after the date, and the blank lin
     summary({ limits: week(4, 140), sessions: [asking], tasks }),
     [
       '18 декабря, пятница\n96% лимита на 5 дней 🟢',
-      'Нужно от тебя:\n1. «Черновики»: выложить?',
+      'Нужно от тебя:\n• «Черновики»: выложить?',
       'Расписание:\n• 🤖 завтра (сб) 08:30 — урок',
     ].join('\n\n'),
   )
@@ -445,16 +445,41 @@ test('the work block lists running sessions with minutes, then queued ones, afte
     text,
     [
       '18 декабря, пятница',
-      'Нужно от тебя:\n1. «Черновики»: выложить?',
+      'Нужно от тебя:\n• «Черновики»: выложить?',
       [
         'В работе:',
-        '1. «blog · подвал», 42 мин',
-        '2. [blog · шапка](https://t.me/bot/4), 5 мин',
-        '3. [Разбор почты](https://t.me/bot/6), 1 мин, ждёт подтверждения',
-        '4. [api · тесты](https://t.me/bot/5), в очереди',
+        '• «blog · подвал», 42 мин',
+        '• [blog · шапка](https://t.me/bot/4), 5 мин',
+        '• [Разбор почты](https://t.me/bot/6), 1 мин, ждёт подтверждения',
+        '• [api · тесты](https://t.me/bot/5), в очереди',
       ].join('\n'),
     ].join('\n\n'),
   )
+})
+
+test('every item of every block carries a bullet and no number: the skill numbers the whole summary', () => {
+  const store = new Store(':memory:')
+  const asking = sessionAsking(store, 'Черновики', 'выложить?')
+  const running = executor(store, 'blog · шапка')
+  const text = summary({
+    sessions: [asking, running],
+    tasks: [scheduled('урок', '2026-12-19 08:30')],
+    work: session => ({
+      running: session.id === running.id,
+      queued: false,
+      since: NOW - 10 * 60_000,
+    }),
+  })
+  assert.equal(
+    text,
+    [
+      '18 декабря, пятница',
+      'Нужно от тебя:\n• «Черновики»: выложить?',
+      'В работе:\n• «blog · шапка», 10 мин',
+      'Расписание:\n• 🤖 завтра (сб) 08:30 — урок',
+    ].join('\n\n'),
+  )
+  assert.doesNotMatch(text, /^\d+\. /m)
 })
 
 test('the work block leaves out the sessions that make a summary, the asking one included', () => {
@@ -493,7 +518,7 @@ test('the work block leaves out the sessions that make a summary, the asking one
         work: () => ({ running: true, queued: false }),
       }),
     ),
-    'В работе:\n1. «blog · шапка»',
+    'В работе:\n• «blog · шапка»',
   )
 })
 
@@ -530,21 +555,21 @@ test('a restart that waits is an item of the work queue: after the turns it wait
     ),
     [
       'В работе:',
-      '1. «blog · подвал», 20 мин',
-      '2. [blog · шапка](https://t.me/bot/4), 12 мин',
-      '3. Перезапуск ассистента, ждёт 3 мин из 10',
-      '4. [Выкладка ассистента](https://t.me/bot/7), 30 мин, ждёт подтверждения',
-      '5. [api · тесты](https://t.me/bot/8), в очереди',
+      '• «blog · подвал», 20 мин',
+      '• [blog · шапка](https://t.me/bot/4), 12 мин',
+      '• Перезапуск ассистента, ждёт 3 мин из 10',
+      '• [Выкладка ассистента](https://t.me/bot/7), 30 мин, ждёт подтверждения',
+      '• [api · тесты](https://t.me/bot/8), в очереди',
     ].join('\n'),
   )
   assert.equal(
     needs(summary({ restart: { ...restart, awaited: [], elsewhere: true } })),
-    'В работе:\n1. Перезапуск ассистента, ждёт 3 мин из 10',
+    'В работе:\n• Перезапуск ассистента, ждёт 3 мин из 10',
     'the turns of other realms are not named',
   )
   assert.equal(
     needs(summary({ restart: { ...restart, awaited: [] } })),
-    'В работе:\n1. Перезапуск ассистента, начинается',
+    'В работе:\n• Перезапуск ассистента, начинается',
   )
 })
 
@@ -571,6 +596,6 @@ test('a running executor whose start is unknown is listed without minutes', () =
         work: () => ({ running: true, queued: false }),
       }),
     ),
-    'В работе:\n1. «blog · шапка»',
+    'В работе:\n• «blog · шапка»',
   )
 })

@@ -97,10 +97,11 @@ export interface QuickSummaryInput {
 const minutesBetween = (from: number, to: number) =>
   Math.max(0, Math.floor((to - from) / MINUTE))
 
-const numbered = (items: string[]) =>
-  items.map((item, index) => `${String(index + 1)}. ${item}`).join('\n')
-
-/** Items of the schedule: a bullet each, not a numbered list, so that times lead the eye. */
+/**
+ * Items of a block, a bullet each. The numbers are the skill's: the summary numbers all its items
+ * in one run across the blocks, so that the owner can answer by number, and the model adds items
+ * of its own to the blocks, so only the whole message knows the number of an item.
+ */
 const bulleted = (items: string[]) => items.map(item => `• ${item}`).join('\n')
 
 const pad = (value: number) => String(value).padStart(2, '0')
@@ -393,8 +394,8 @@ export function quickSummary(input: QuickSummaryInput): string {
   const limit = limitLine(input)
   const head = [dateLine(input.now, input.timezone, input.language), limit]
   const blocks = [
-    asked.length > 0 ? `${t('summary.needs')}\n${numbered(asked)}` : '',
-    active.length > 0 ? `${t('summary.working')}\n${numbered(active)}` : '',
+    asked.length > 0 ? `${t('summary.needs')}\n${bulleted(asked)}` : '',
+    active.length > 0 ? `${t('summary.working')}\n${bulleted(active)}` : '',
     planned.length > 0 ? `${t('summary.schedule')}\n${bulleted(planned)}` : '',
   ].filter(Boolean)
   return [head.filter(Boolean).join('\n'), ...blocks].join('\n\n')
