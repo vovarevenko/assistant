@@ -13,7 +13,12 @@ import type { Config } from './config.ts'
 import { namesIn, openFolderStrict, real } from './files.ts'
 import { logger } from './log.ts'
 import type { SessionRow } from './store.ts'
-import type { ChatTarget, Transport } from './transport.ts'
+import {
+  CAPTION_LIMIT,
+  type ChatTarget,
+  type OutgoingFile,
+  type Transport,
+} from './transport.ts'
 
 const log = logger('outbox')
 
@@ -29,15 +34,29 @@ export const OUTBOX_POLL_MS = 3000
 /** The most a message file may hold; a larger one is a mistake of the program and is dropped. */
 export const MESSAGE_LIMIT = 16 * 1024
 
+/** The most a picture file may hold: what Telegram takes as a picture. */
+export const IMAGE_LIMIT = 10 * 1024 * 1024
+
+/**
+ * How long a text file waits for a picture of the same name before it is sent on its own. A
+ * program writes the caption first and the picture right after it, and a caption sent alone
+ * would arrive before the picture and as a separate message.
+ */
+export const CAPTION_WAIT_MS = 2000
+
 /** The most files taken in one look: a folder others write can hold millions of names. */
 const SCAN_LIMIT = 200
 
 /**
  * The name of a message file: the session it goes to (its id or the short id the agents see),
- * an optional part that keeps the name unique, and `.txt`. A name that starts with a dot is a
- * file still being written and is left alone.
+ * an optional part that keeps the name unique, and `.txt` for text or `.png`, `.jpg`, `.jpeg`
+ * for a picture. A name that starts with a dot is a file still being written and is left alone.
  */
-const MESSAGE_NAME = /^([0-9a-f-]{6,36})(?:\.[^/]*)?\.txt$/i
+const MESSAGE_NAME = /^([0-9a-f-]{6,36})(?:\.[^/]*)?\.(txt|png|jpe?g)$/i
+
+/** The caption of a picture is the text file of the same name. */
+const captionName = (image: string): string =>
+  `${image.slice(0, image.lastIndexOf('.'))}.txt`
 
 /** Where local programs put messages for the threads of the realm's sessions. */
 export const outboxPath = (config: Config): string =>
@@ -68,29 +87,35 @@ export interface OutboxDeps {
     resolve(ref: string, realm: string): SessionRow
     target(session: SessionRow): ChatTarget | undefined
   }
-  transport: Pick<Transport, 'send'>
+  transport: Pick<Transport, 'send' | 'sendPhoto'>
+  /** How long a text file waits for a picture it may be the caption of; for tests. */
+  captionWait?: number
 }
 
-/** One message file: its name, its session and when it was written. */
+/**
+ * One message file: its name, its session and when it was written. A picture has the name of
+ * its caption file, when there is one.
+ */
 interface Pending {
   name: string
   session: string
   written: number
+  image: boolean
+  caption?: string
 }
 
 /** What a message file holds, or why it is not taken. */
 export type Content = { text: string } | { problem: string }
 
+/** The bytes of a file, or why it is not taken. */
+type Bytes = { bytes: Buffer } | { problem: string }
+
 /**
- * Reads a text file of the open folder `folder`, up to `limit` bytes. The file is opened without
+ * Reads a file of the open folder `folder`, up to `limit` bytes. The file is opened without
  * following a link and read only when it is a regular file: a pipe in its place would hold the
  * gateway up.
  */
-export function readMessage(
-  folder: string,
-  name: string,
-  limit: number = MESSAGE_LIMIT,
-): Content {
+function readBytes(folder: string, name: string, limit: number): Bytes {
   let fd: number | undefined
   try {
     fd = openSync(
@@ -102,12 +127,7 @@ export function readMessage(
     if (stat.size > limit) return { problem: 'too large' }
     const buffer = Buffer.alloc(stat.size)
     const read = readSync(fd, buffer, 0, stat.size, 0)
-    const text = buffer
-      .subarray(0, read)
-      .toString('utf8')
-      .replace(/^﻿/u, '')
-      .trim()
-    return text ? { text } : { problem: 'empty' }
+    return { bytes: buffer.subarray(0, read) }
   } catch (error) {
     return {
       problem:
@@ -120,10 +140,45 @@ export function readMessage(
   }
 }
 
+/** Reads a text file of the open folder `folder`, up to `limit` bytes. */
+export function readMessage(
+  folder: string,
+  name: string,
+  limit: number = MESSAGE_LIMIT,
+): Content {
+  const read = readBytes(folder, name, limit)
+  if ('problem' in read) return read
+  const text = read.bytes.toString('utf8').replace(/^﻿/u, '').trim()
+  return text ? { text } : { problem: 'empty' }
+}
+
+/** A picture file of the open folder, named for what it holds, or why it is not taken. */
+function readImage(
+  folder: string,
+  name: string,
+): OutgoingFile | { problem: string } {
+  const read = readBytes(folder, name, IMAGE_LIMIT)
+  if ('problem' in read) return read
+  const { bytes } = read
+  if (bytes.length === 0) return { problem: 'empty' }
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE))
+    return { name: 'image.png', bytes }
+  if (bytes.subarray(0, 3).equals(JPEG_SIGNATURE))
+    return { name: 'image.jpg', bytes }
+  return { problem: 'not a PNG or JPEG picture' }
+}
+
+const PNG_SIGNATURE = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+])
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff])
+
 /**
  * The outbox of one realm: a folder in its workspace where local programs (cron jobs, project
- * scripts, executors' commands) leave plain text for the thread of a session. The gateway sends
- * each file as it is, without Markdown and without waking the session's agent, and deletes it.
+ * scripts, executors' commands) leave plain text, or a picture with a caption, for the thread of
+ * a session. The gateway sends each file as it is, without Markdown and without waking the
+ * session's agent, and deletes it. A text file next to a picture of the same name is its
+ * caption and goes in the same message.
  * A file is deleted before it is sent: a message is delivered at most once, and a file that
  * cannot be delivered does not come back on every look. See `docs/outbox.md`.
  */
@@ -180,40 +235,86 @@ export class Outbox {
       return 0
     }
     this.failure = undefined
-    const messages: { pending: Pending; content: Content }[] = []
+    let sent = 0
     try {
-      const pending = this.pending(folder.path)
-      for (const entry of pending) {
-        const content = readMessage(folder.path, entry.name)
-        if (this.remove(folder.path, entry.name))
-          messages.push({ pending: entry, content })
+      for (const entry of this.pending(folder.path)) {
+        // oxlint-disable-next-line no-await-in-loop -- messages of a session must arrive in order
+        const done = await this.deliverOne(folder.path, entry)
+        if (done) sent += 1
       }
     } finally {
       closeSync(folder.fd)
     }
-    let sent = 0
-    for (const { pending, content } of messages) {
-      // oxlint-disable-next-line no-await-in-loop -- messages of a session must arrive in order
-      if (await this.send(pending, content)) sent += 1
-    }
     return sent
   }
 
-  /** The message files of the open folder, oldest first. */
+  /**
+   * The message files of the open folder, oldest first. A text file that is the caption of a
+   * picture is not a message of its own, and one that a picture may still join is left for the
+   * next look.
+   */
   private pending(folder: string): Pending[] {
+    const names = namesIn(folder, SCAN_LIMIT).names
+    const lower = new Map(names.map(name => [name.toLowerCase(), name]))
+    const wait = this.deps.captionWait ?? CAPTION_WAIT_MS
+    const now = Date.now()
     const found: Pending[] = []
-    for (const name of namesIn(folder, SCAN_LIMIT).names) {
+    for (const name of names) {
       const session = messageSession(name)
       if (session === undefined) continue
       const stat = lstatSync(`${folder}/${name}`, { throwIfNoEntry: false })
       if (stat === undefined) continue
-      found.push({ name, session, written: stat.mtimeMs })
+      const written = stat.mtimeMs
+      const image = !name.toLowerCase().endsWith('.txt')
+      if (image) {
+        const caption = lower.get(captionName(name).toLowerCase())
+        found.push({ name, session, written, image, caption })
+        continue
+      }
+      const base = name.slice(0, -'.txt'.length).toLowerCase()
+      if (['.png', '.jpg', '.jpeg'].some(end => lower.has(base + end))) continue
+      // A time a little ahead of the clock is a fresh file too; one far ahead must not hold it up.
+      if (Math.abs(now - written) < wait) continue
+      found.push({ name, session, written, image })
     }
     return found.toSorted(
       (a, b) =>
         a.written - b.written ||
         (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
     )
+  }
+
+  /** Takes one message out of the folder and sends it; false when it was not sent. */
+  private async deliverOne(folder: string, entry: Pending): Promise<boolean> {
+    if (!entry.image) {
+      const content = readMessage(folder, entry.name)
+      return this.remove(folder, entry.name) ? this.send(entry, content) : false
+    }
+    const image = readImage(folder, entry.name)
+    const caption =
+      entry.caption === undefined
+        ? undefined
+        : readMessage(folder, entry.caption)
+    if (!this.remove(folder, entry.name)) return false
+    if ('problem' in image) {
+      // A picture that cannot be sent takes its caption with it, like any message that is dropped.
+      if (entry.caption !== undefined) this.remove(folder, entry.caption)
+      return this.send(entry, image)
+    }
+    let text: string | undefined
+    if (entry.caption !== undefined && caption !== undefined) {
+      // A caption that cannot be deleted would be sent again alone, so it is not used here.
+      if (this.remove(folder, entry.caption)) {
+        if ('text' in caption) text = caption.text
+        else
+          log.warn(`a caption file is dropped: ${caption.problem}`, {
+            realm: this.deps.realm,
+            file: entry.caption,
+            session: entry.session,
+          })
+      }
+    }
+    return this.send(entry, image, text)
   }
 
   /** Deletes a message file; false when it stays, and then it is not sent. */
@@ -237,8 +338,16 @@ export class Outbox {
     }
   }
 
-  /** Sends one message to the thread of its session; false when it could not be. */
-  private async send(pending: Pending, content: Content): Promise<boolean> {
+  /**
+   * Sends one message to the thread of its session; false when it could not be. A picture goes
+   * with its caption in one message. A caption longer than Telegram takes follows the picture
+   * as a text message of its own, so none of it is lost.
+   */
+  private async send(
+    pending: Pending,
+    content: Content | OutgoingFile,
+    caption?: string,
+  ): Promise<boolean> {
     const { realm, sessions, transport } = this.deps
     const fields = { realm, file: pending.name, session: pending.session }
     if ('problem' in content) {
@@ -257,7 +366,13 @@ export class Outbox {
       return false
     }
     try {
-      await transport.send(target, content.text, { plain: true })
+      if ('text' in content) {
+        await transport.send(target, content.text, { plain: true })
+      } else {
+        const long = caption !== undefined && caption.length > CAPTION_LIMIT
+        await transport.sendPhoto(target, content, long ? undefined : caption)
+        if (long) await transport.send(target, caption, { plain: true })
+      }
       log.info('a message from the outbox was sent', fields)
       return true
     } catch (error) {

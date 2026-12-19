@@ -296,4 +296,17 @@ export class TelegramTransport implements Transport {
     )
     return message.message_id
   }
+
+  async sendPhoto(
+    target: ChatTarget,
+    photo: OutgoingFile,
+    caption?: string,
+  ): Promise<number> {
+    const message = await this.bot.api.sendPhoto(
+      target.chatId,
+      new InputFile(photo.bytes, photo.name),
+      { ...thread(target), caption },
+    )
+    return message.message_id
+  }
 }

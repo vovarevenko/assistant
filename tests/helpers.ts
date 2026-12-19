@@ -9,7 +9,12 @@ import {
   ROOT_DIR,
 } from '../src/config.ts'
 import { createRealm, type Realm, Realms } from '../src/realms.ts'
-import type { ChatTarget, SendOptions, Transport } from '../src/transport.ts'
+import type {
+  ChatTarget,
+  OutgoingFile,
+  SendOptions,
+  Transport,
+} from '../src/transport.ts'
 
 // The gateway follows the settings files git and ssh take from its environment, so a session
 // that runs the tests with its own (a proxy in `GIT_SSH_COMMAND`, `GIT_CONFIG_*` pairs) would
@@ -80,6 +85,12 @@ export interface SentMessage {
 /** Records what the gateway would have sent to the chat. */
 export class FakeTransport implements Transport {
   readonly sent: SentMessage[] = []
+  /** The pictures sent with `sendPhoto`. */
+  readonly photos: {
+    target: ChatTarget
+    photo: OutgoingFile
+    caption?: string
+  }[] = []
   readonly deletedThreads: number[] = []
   readonly renamed: { threadId: number; title: string }[] = []
   readonly created: string[] = []
@@ -153,6 +164,16 @@ export class FakeTransport implements Transport {
   }
 
   sendFile(): Promise<number> {
+    this.nextMessage += 1
+    return Promise.resolve(this.nextMessage)
+  }
+
+  sendPhoto(
+    target: ChatTarget,
+    photo: OutgoingFile,
+    caption?: string,
+  ): Promise<number> {
+    this.photos.push({ target, photo, caption })
     this.nextMessage += 1
     return Promise.resolve(this.nextMessage)
   }

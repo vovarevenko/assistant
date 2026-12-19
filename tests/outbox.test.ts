@@ -12,10 +12,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import type { Bot } from 'grammy'
+import type { Bot, InputFile } from 'grammy'
 
 import { executorSettings } from '../src/agent/settings.ts'
 import {
+  CAPTION_WAIT_MS,
+  IMAGE_LIMIT,
   MESSAGE_LIMIT,
   messageSession,
   Outbox,
@@ -41,9 +43,26 @@ const sessions = {
   target: (): ChatTarget => TARGET,
 }
 
-function setup(transport = new FakeTransport()) {
+/** A picture: the signature of a PNG and some bytes. */
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from('picture'),
+])
+const JPEG = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff]),
+  Buffer.from('jpg'),
+])
+
+/** A text file waits for a picture only when the test says so: a fresh file would wait. */
+function setup(transport = new FakeTransport(), captionWait = 0) {
   const workspace = mkdtempSync(join(tmpdir(), 'assistant-outbox-'))
-  const outbox = new Outbox({ realm: 'main', workspace, sessions, transport })
+  const outbox = new Outbox({
+    realm: 'main',
+    workspace,
+    sessions,
+    transport,
+    captionWait,
+  })
   const folder = join(workspace, OUTBOX_FOLDER)
   return { workspace, outbox, folder, transport }
 }
@@ -53,6 +72,11 @@ test('a message file names its session, and a name being written is no message',
   assert.equal(messageSession('1A2B3C4D.1765930000.42.txt'), '1a2b3c4d')
   assert.equal(messageSession(`${SESSION}.x.txt`), SESSION)
   assert.equal(messageSession('.1a2b3c4d.tmp.txt'), undefined)
+  assert.equal(messageSession('1a2b3c4d.5.png'), '1a2b3c4d')
+  assert.equal(messageSession('1a2b3c4d.5.JPG'), '1a2b3c4d')
+  assert.equal(messageSession('1a2b3c4d.5.jpeg'), '1a2b3c4d')
+  assert.equal(messageSession('.1a2b3c4d.5.png'), undefined)
+  assert.equal(messageSession('1a2b3c4d.5.gif'), undefined)
   assert.equal(messageSession('1a2b3c4d.json'), undefined)
   assert.equal(messageSession('dd4b5.txt'), undefined, 'too short an id')
   assert.equal(messageSession('notes.txt'), undefined)
@@ -152,6 +176,121 @@ test('an outbox replaced by a link is not followed, and the files it leads to st
   assert.deepEqual(readdirSync(elsewhere), ['1a2b3c4d.txt'])
 })
 
+test('a picture goes with its caption in one message, and both files are gone', async () => {
+  const { outbox, folder, transport } = setup()
+  outbox.ensure()
+  writeFileSync(join(folder, '1a2b3c4d.1.txt'), 'Название *видео*\n')
+  writeFileSync(join(folder, '1a2b3c4d.1.png'), PNG)
+  assert.equal(await outbox.deliver(), 1)
+  assert.deepEqual(
+    transport.sent,
+    [],
+    'the caption is not a message of its own',
+  )
+  assert.deepEqual(transport.photos, [
+    {
+      target: TARGET,
+      photo: { name: 'image.png', bytes: PNG },
+      caption: 'Название *видео*',
+    },
+  ])
+  assert.deepEqual(readdirSync(folder), [])
+})
+
+test('a picture goes without a caption, and a JPEG is as good as a PNG', async () => {
+  const { outbox, folder, transport } = setup()
+  outbox.ensure()
+  writeFileSync(join(folder, '1a2b3c4d.1.jpeg'), JPEG)
+  writeFileSync(join(folder, '1a2b3c4d.2.JPG'), JPEG)
+  assert.equal(await outbox.deliver(), 2)
+  assert.deepEqual(
+    transport.photos.map(({ photo, caption }) => [photo.name, caption]),
+    [
+      ['image.jpg', undefined],
+      ['image.jpg', undefined],
+    ],
+  )
+  assert.deepEqual(readdirSync(folder), [])
+})
+
+test('a caption longer than Telegram takes follows the picture whole', async () => {
+  const { outbox, folder, transport } = setup()
+  outbox.ensure()
+  const long = 'я'.repeat(1025)
+  const fits = 'я'.repeat(1024)
+  writeFileSync(join(folder, '1a2b3c4d.1.txt'), fits)
+  writeFileSync(join(folder, '1a2b3c4d.1.png'), PNG)
+  writeFileSync(join(folder, '1a2b3c4d.2.txt'), long)
+  writeFileSync(join(folder, '1a2b3c4d.2.png'), PNG)
+  const now = Date.now() / 1000
+  utimesSync(join(folder, '1a2b3c4d.1.png'), now - 20, now - 20)
+  assert.equal(await outbox.deliver(), 2)
+  assert.deepEqual(
+    transport.photos.map(({ caption }) => caption),
+    [fits, undefined],
+  )
+  assert.deepEqual(
+    transport.sent.map(message => [message.markdown, message.options]),
+    [[long, { plain: true }]],
+  )
+})
+
+test('a text file waits for the picture it may be the caption of', async () => {
+  const { outbox, folder, transport } = setup(
+    new FakeTransport(),
+    CAPTION_WAIT_MS,
+  )
+  outbox.ensure()
+  const caption = join(folder, '1a2b3c4d.1.txt')
+  writeFileSync(caption, 'later a picture')
+  assert.equal(await outbox.deliver(), 0, 'just written: it may be a caption')
+  assert.deepEqual(readdirSync(folder), ['1a2b3c4d.1.txt'])
+  writeFileSync(join(folder, '1a2b3c4d.1.png'), PNG)
+  assert.equal(await outbox.deliver(), 1)
+  assert.equal(transport.photos[0]?.caption, 'later a picture')
+  assert.equal(transport.sent.length, 0)
+  assert.deepEqual(readdirSync(folder), [])
+  // No picture comes: after the wait the text goes alone, as a text message.
+  writeFileSync(caption, 'no picture')
+  const old = Date.now() / 1000 - CAPTION_WAIT_MS / 1000 - 1
+  utimesSync(caption, old, old)
+  assert.equal(await outbox.deliver(), 1)
+  assert.deepEqual(
+    transport.sent.map(message => message.markdown),
+    ['no picture'],
+  )
+})
+
+test('a picture that cannot be sent is dropped with its caption, and the rest go', async () => {
+  const { outbox, folder, transport } = setup()
+  outbox.ensure()
+  writeFileSync(join(folder, '1a2b3c4d.1.png'), Buffer.alloc(IMAGE_LIMIT + 1))
+  writeFileSync(join(folder, '1a2b3c4d.1.txt'), 'caption of a large one')
+  writeFileSync(join(folder, '1a2b3c4d.2.png'), 'not a picture')
+  writeFileSync(join(folder, '1a2b3c4d.3.png'), '')
+  writeFileSync(join(folder, 'ffffffff.4.png'), PNG)
+  writeFileSync(join(folder, '1a2b3c4d.5.png'), PNG)
+  writeFileSync(join(folder, '1a2b3c4d.5.txt'), '  \n')
+  assert.equal(await outbox.deliver(), 1)
+  assert.deepEqual(
+    transport.photos.map(({ caption }) => caption),
+    [undefined],
+  )
+  assert.deepEqual(transport.sent, [])
+  assert.deepEqual(readdirSync(folder), [])
+})
+
+test('a picture is not followed through a link', async () => {
+  const { outbox, folder, transport } = setup()
+  outbox.ensure()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'assistant-elsewhere-'))
+  writeFileSync(join(elsewhere, 'secret.png'), PNG)
+  symlinkSync(join(elsewhere, 'secret.png'), join(folder, '1a2b3c4d.1.png'))
+  assert.equal(await outbox.deliver(), 0)
+  assert.deepEqual(transport.photos, [])
+  assert.deepEqual(readdirSync(elsewhere), ['secret.png'])
+})
+
 interface Writable {
   sandbox: { filesystem: { allowWrite: string[] } }
 }
@@ -200,6 +339,31 @@ test('plain text reaches Telegram as it is, without Markdown', async () => {
         disable_notification: undefined,
         reply_markup: undefined,
       },
+    },
+  ])
+})
+
+test('a picture reaches Telegram as a picture with its caption', async () => {
+  const calls: { chatId: number; name: string; other: object }[] = []
+  const bot = {
+    api: {
+      sendPhoto: (chatId: number, file: InputFile, other: object) => {
+        calls.push({ chatId, name: file.filename ?? '', other })
+        return Promise.resolve({ message_id: 9 })
+      },
+    },
+  } as unknown as Bot
+  const id = await new TelegramTransport(bot).sendPhoto(
+    TARGET,
+    { name: 'image.png', bytes: PNG },
+    'Название',
+  )
+  assert.equal(id, 9)
+  assert.deepEqual(calls, [
+    {
+      chatId: 42,
+      name: 'image.png',
+      other: { message_thread_id: 7, caption: 'Название' },
     },
   ])
 })

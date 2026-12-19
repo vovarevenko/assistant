@@ -65,7 +65,19 @@ export interface Transport {
     file: OutgoingFile,
     caption?: string,
   ): Promise<number>
+  /**
+   * Sends a PNG or JPEG as a picture, with a caption in the same message. The caption is plain
+   * text of at most `CAPTION_LIMIT` characters.
+   */
+  sendPhoto(
+    target: ChatTarget,
+    photo: OutgoingFile,
+    caption?: string,
+  ): Promise<number>
 }
+
+/** The most characters a caption of a picture may hold. */
+export const CAPTION_LIMIT = 1024
 
 /** A file to send: its name and its bytes. */
 export interface OutgoingFile {
