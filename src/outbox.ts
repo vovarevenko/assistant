@@ -78,14 +78,19 @@ interface Pending {
   written: number
 }
 
-/** What a message file holds, or why it is not delivered. */
-type Content = { text: string } | { problem: string }
+/** What a message file holds, or why it is not taken. */
+export type Content = { text: string } | { problem: string }
 
 /**
- * Reads a message file of the open folder `folder`. The file is opened without following a link
- * and read only when it is a regular file: a pipe in its place would hold the gateway up.
+ * Reads a text file of the open folder `folder`, up to `limit` bytes. The file is opened without
+ * following a link and read only when it is a regular file: a pipe in its place would hold the
+ * gateway up.
  */
-function readMessage(folder: string, name: string): Content {
+export function readMessage(
+  folder: string,
+  name: string,
+  limit: number = MESSAGE_LIMIT,
+): Content {
   let fd: number | undefined
   try {
     fd = openSync(
@@ -94,7 +99,7 @@ function readMessage(folder: string, name: string): Content {
     )
     const stat = fstatSync(fd)
     if (!stat.isFile()) return { problem: 'not a regular file' }
-    if (stat.size > MESSAGE_LIMIT) return { problem: 'too large' }
+    if (stat.size > limit) return { problem: 'too large' }
     const buffer = Buffer.alloc(stat.size)
     const read = readSync(fd, buffer, 0, stat.size, 0)
     const text = buffer
