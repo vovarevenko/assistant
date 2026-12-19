@@ -10,7 +10,6 @@
   "turn.failed": "⚠️ Ход завершился с ошибкой: {reason}",
 
   "approval.title": "Нужно подтверждение",
-  "approval.background": "Фоновая сессия «{title}»",
   "approval.unsandboxed": "вне песочницы",
   "approval.allow": "✅ Разрешить",
   "approval.deny": "❌ Отклонить",

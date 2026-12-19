@@ -270,6 +270,50 @@ test('the background thread is created once and is exempt from expiry', async ()
   })
 })
 
+test('a session without a chat asks for a confirmation in a thread of its own, one for calls that ask at once', async () => {
+  const { sessions, transport, store, home } = await setup()
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    title: 'Event: mediabox',
+  })
+  const authorize = (
+    sessions as unknown as {
+      authorize: (
+        id: string,
+        tool: string,
+        input: Record<string, unknown>,
+        signal: AbortSignal,
+      ) => Promise<{ behavior: string }>
+    }
+  ).authorize.bind(sessions)
+  const abort = new AbortController()
+  const call = { command: './tool edit 1', dangerouslyDisableSandbox: true }
+  const asked = [
+    authorize(session.id, 'Bash', call, abort.signal),
+    authorize(session.id, 'Bash', call, abort.signal),
+  ]
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(transport.created, ['Event: mediabox'])
+  const row = store.getSession(session.id)
+  assert.equal(row?.chat_id, PRIMARY_ID)
+  assert.ok(row.thread_id)
+  const requests = transport.sent.filter(sent => sent.options?.buttons)
+  assert.equal(requests.length, 2)
+  for (const request of requests) {
+    assert.deepEqual(request.target, {
+      chatId: PRIMARY_ID,
+      threadId: row.thread_id,
+    })
+    assert.match(request.markdown, /\.\/tool edit 1/u)
+  }
+  assert.equal(sessions.activity(row).awaitingApproval, true)
+  abort.abort()
+  for (const verdict of await Promise.all(asked))
+    assert.equal(verdict.behavior, 'deny')
+  assert.equal(sessions.activity(row).awaitingApproval, false)
+})
+
 test('without threads the gateway still works: targets simply have no thread', async () => {
   const { sessions, transport } = await setup()
   transport.threads = false

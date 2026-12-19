@@ -173,6 +173,31 @@ test('a batch that needs the owner gets a thread of its own and lives on', async
   assert.notEqual(sent.options?.silent, true)
 })
 
+test('a batch whose turn asked for a confirmation answers in the thread it got then, and the thread stays', async () => {
+  const { events, write, inputs, store, transport, sessions, finish } =
+    await setup()
+  write('one.txt', 'project: mediabox\nNew video')
+  events.look()
+  const id = inputs[0]?.session ?? ''
+  const row = store.getSession(id)
+  assert.ok(row)
+  // What the gateway does when a call of the turn asks the owner.
+  const thread = await sessions.attachThread(row, row.title)
+  await finish(id)
+  const session = store.getSession(id)
+  assert.equal(session?.thread_id, thread.threadId, 'the session lives on')
+  assert.deepEqual(transport.created, [row.title], 'no background notice')
+  assert.deepEqual(transport.sent, [
+    {
+      target: thread,
+      markdown: 'Done: the description is clean.',
+      options: undefined,
+    },
+  ])
+  write('two.txt', 'Second')
+  assert.equal(events.look(), 1, 'the next events are not held back')
+})
+
 test('a failed batch is reported aloud in a thread of its own', async () => {
   const { events, write, inputs, transport, finish } = await setup()
   write('one.txt', 'Something')

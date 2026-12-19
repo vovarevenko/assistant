@@ -103,7 +103,7 @@ export function eventsInput(
     '',
     ...blocks,
     '',
-    "The owner sees no thread of this session. Your final answer goes silently to the background thread: one or two lines on what was done, in the owner's language. If the owner has to answer or decide, end with `turn_status` `question` (or `waiting` while you wait for something the gateway will wake you for): the gateway then gives this session a thread of its own, with your answer, where the owner can reply.",
+    "The owner sees no thread of this session. Your final answer goes silently to the background thread: one or two lines on what was done, in the owner's language. If the owner has to answer or decide, end with `turn_status` `question` (or `waiting` while you wait for something the gateway will wake you for): the gateway then gives this session a thread of its own, with your answer, where the owner can reply. A session that asked the owner to confirm a call has that thread already, and your answer goes there.",
   ].join('\n')
 }
 
@@ -387,7 +387,8 @@ export class Events {
    * Reports how the turn of a batch ended. A batch that went well is a silent line in the
    * background thread, and its session is deleted. One that failed, or that needs the owner,
    * gets a thread of its own, where the owner can answer; the session then lives on as any
-   * other thread.
+   * other thread. So does one that asked the owner for a confirmation during the turn: it got
+   * its thread then, and its answer is there already.
    */
   async onTurnEnd(session: SessionRow, outcome: TurnOutcome): Promise<void> {
     const all = this.accepted()
@@ -411,7 +412,11 @@ export class Events {
       : !outcome.ok || outcome.interrupted
     const asks = report ? report.status === 'blocked' : declared === 'question'
     const urgent = failed || asks || report?.importance === 'high'
-    if (!urgent && declared !== 'waiting') {
+    // A turn that asked the owner for a confirmation has a thread of its own by now, and the
+    // gateway has answered there already: the thread stays, and only a report is added to it.
+    const answered = session.chat_id !== null
+    if (answered && !report) return
+    if (!urgent && declared !== 'waiting' && !answered) {
       await sessions.notify(`⚙️ ${entry.title}\n\n${body}`, {
         silent: true,
         chatId: this.deps.chatId,
@@ -419,7 +424,13 @@ export class Events {
       await sessions.remove(current)
       return
     }
-    const icon = failed ? '⚠️' : asks ? '❓' : '⏳'
+    const icon = failed
+      ? '⚠️'
+      : asks
+        ? '❓'
+        : declared === 'waiting'
+          ? '⏳'
+          : '✅'
     const target =
       sessions.target(current) ??
       (await sessions.attachThread(current, entry.title))

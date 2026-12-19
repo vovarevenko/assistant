@@ -324,6 +324,8 @@ export class Sessions {
   private readonly retried = new Set<string>()
   /** Number of tool calls of a session waiting for the owner's confirmation. */
   private readonly asking = new Map<string, number>()
+  /** Threads being opened for sessions without a chat that ask the owner, by session. */
+  private readonly opening = new Map<string, Promise<ChatTarget>>()
   /** Clones of project repositories under way, by project folder. */
   private readonly clones = new Map<string, Promise<void>>()
   /** Inputs waiting for the clone the first process of their session needs, by session. */
@@ -1068,18 +1070,11 @@ export class Sessions {
         ? classifyAssistantCall(toolName, input)
         : classifyExecutorCall(toolName, input, this.config.executor.sandbox)
     if (verdict === 'allow') return { behavior: 'allow', updatedInput: input }
-    const target =
-      this.target(session) ??
-      (await this.backgroundTarget(
-        this.realmOf(session).config.telegram.primaryUserId,
-      ))
-    const header =
-      session.chat_id === null
-        ? `${t('approval.background', { title: session.title })}\n`
-        : ''
     this.asking.set(sessionId, (this.asking.get(sessionId) ?? 0) + 1)
-    const allowed = await this.approvals
-      .request(target, `${header}${describeCall(toolName, input)}`, signal)
+    const allowed = await this.askingTarget(session)
+      .then(target =>
+        this.approvals.request(target, describeCall(toolName, input), signal),
+      )
       .finally(() => {
         const left = (this.asking.get(sessionId) ?? 1) - 1
         if (left > 0) this.asking.set(sessionId, left)
@@ -1092,6 +1087,24 @@ export class Sessions {
           message:
             'The owner declined this action. Do not retry it another way: offer a different approach or stop.',
         }
+  }
+
+  /**
+   * Where a call of the session asks the owner: the thread of the session. A session without a
+   * chat (a task of the tracker, events of the server) gets a thread of its own first, as it
+   * does when its turn ends with a question: a button among the silent lines of the background
+   * thread goes unseen, and the turn waits for nobody. Calls that ask at once share the thread.
+   */
+  private askingTarget(session: SessionRow): Promise<ChatTarget> {
+    const own = this.target(session)
+    if (own) return Promise.resolve(own)
+    const known = this.opening.get(session.id)
+    if (known) return known
+    const opened = this.attachThread(session, session.title).finally(() => {
+      this.opening.delete(session.id)
+    })
+    this.opening.set(session.id, opened)
+    return opened
   }
 
   // --- Sessions for projects and tasks ----------------------------------------------------
@@ -1477,7 +1490,7 @@ export class Sessions {
     log.info('assistant thread icons: done', { threads: threads.length })
   }
 
-  /** The pinned "background" thread: silent reports and confirmations of sessions without a chat. */
+  /** The pinned "background" thread: silent reports of sessions without a chat and notices of the gateway. */
   async backgroundTarget(chatId: number): Promise<ChatTarget> {
     const known = this.store.kvGet<string>(backgroundKey(chatId))
     const session = known ? this.store.getSession(known) : undefined
