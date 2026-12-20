@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join, parse } from 'node:path'
 
 import { autoRetry } from '@grammyjs/auto-retry'
 import { type Api, Bot, type Context } from 'grammy'
@@ -22,6 +23,11 @@ const log = logger('bot')
 
 /** The cloud Bot API does not hand out files larger than this. */
 const DOWNLOAD_LIMIT = 20 * 1024 * 1024
+/**
+ * How long an album waits for its next message. Telegram sends the files of an album as separate
+ * updates a moment apart; a pause this long after the last one means the album is complete.
+ */
+const ALBUM_QUIET_MS = 1500
 /** At most one report per unknown sender in this period. */
 const STRANGER_QUIET_MS = 10 * 60_000
 
@@ -116,6 +122,18 @@ export function createBot(deps: BotDeps): Bot {
   return bot
 }
 
+/**
+ * The path for a file in a folder. The stamp tells seconds only, and the files of an album come
+ * within one: a name that is taken gets a number, so that no file replaces another.
+ */
+function freePath(folder: string, name: string): string {
+  const { name: base, ext } = parse(name)
+  let path = join(folder, name)
+  for (let n = 2; existsSync(path); n += 1)
+    path = join(folder, `${base}-${String(n)}${ext}`)
+  return path
+}
+
 /** Saves an attachment into the inbox and returns its path, or a note for the model when it cannot be saved. */
 async function saveAttachment(
   ctx: Context,
@@ -143,7 +161,7 @@ async function saveAttachment(
       throw new Error(
         `${config.paths.inbox} leads out of the workspace and the home folder`,
       )
-    const path = join(inbox, `${stamp(new Date())}-${safeName(name)}`)
+    const path = freePath(inbox, `${stamp(new Date())}-${safeName(name)}`)
     writeInside(path, root, Buffer.from(await response.arrayBuffer()), 0o664)
     return `[Attachment saved: ${path}]`
   } catch (error) {
@@ -243,30 +261,13 @@ function forwardedFrom(
   }
 }
 
-/**
- * Turns a Telegram message into the text an agent receives. Nothing about the account that
- * sent it is included: every account of a realm is the same owner to the model. `config` is
- * the configuration of the realm the chat belongs to: attachments go to its inbox.
- */
-async function toInbound(
+/** The notes for the model about the files and the location a message carries, in its order. */
+async function attachmentsOf(
   ctx: Context,
   config: Config,
   message: Message,
-  accounts: ServedAccounts,
-): Promise<InboundMessage | undefined> {
+): Promise<string[]> {
   const parts: string[] = []
-  if (message.from) accounts.note(message.from)
-  if (message.forward_origin?.type === 'hidden_user')
-    await accounts.complete(ctx.api)
-  const origin = forwardedFrom(message, config.realm, accounts)
-  if (message.forward_origin) {
-    parts.push(
-      origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
-    )
-  }
-  const text = message.text ?? message.caption
-  if (text) parts.push(text)
-
   if (message.document) {
     parts.push(
       await saveAttachment(
@@ -320,14 +321,104 @@ async function toInbound(
     const { latitude, longitude } = message.location
     parts.push(`[Location: ${String(latitude)}, ${String(longitude)}]`)
   }
+  return parts
+}
+
+/**
+ * Turns a Telegram message into the text an agent receives. Nothing about the account that
+ * sent it is included: every account of a realm is the same owner to the model. `config` is
+ * the configuration of the realm the chat belongs to: attachments go to its inbox. The messages
+ * of one album come together, in the order they were sent: one text, with the caption and the
+ * files of all of them.
+ */
+async function toInbound(
+  ctx: Context,
+  config: Config,
+  messages: readonly Message[],
+  accounts: ServedAccounts,
+): Promise<InboundMessage | undefined> {
+  const [message, ...rest] = messages
+  if (!message) return undefined
+  const parts: string[] = []
+  for (const each of messages) {
+    if (each.from) accounts.note(each.from)
+  }
+  if (message.forward_origin?.type === 'hidden_user')
+    await accounts.complete(ctx.api)
+  const origin = forwardedFrom(message, config.realm, accounts)
+  if (message.forward_origin) {
+    parts.push(
+      origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
+    )
+  }
+  // Telegram puts the caption of an album on one of its messages; two captions are both kept.
+  const texts = new Set(
+    messages.flatMap(each => {
+      const text = each.text ?? each.caption
+      return text ? [text] : []
+    }),
+  )
+  parts.push(...texts)
+  for (const each of messages) {
+    // The files are saved one after another: their names are told apart by what is already there.
+    // oxlint-disable-next-line no-await-in-loop -- see above
+    parts.push(...(await attachmentsOf(ctx, config, each)))
+  }
 
   if (parts.length === 0) return undefined
   return {
     chatId: message.chat.id,
     threadId: message.message_thread_id,
     messageId: message.message_id,
+    alsoMessageIds: rest.map(each => each.message_id),
     text: parts.join('\n\n'),
-    replyToMessageId: message.reply_to_message?.message_id,
+    replyToMessageId: messages.find(each => each.reply_to_message)
+      ?.reply_to_message?.message_id,
+  }
+}
+
+/** An album being received: the messages that came so far, and the timer of its end. */
+interface Album {
+  ctx: Context
+  messages: Message[]
+  timer?: NodeJS.Timeout
+}
+
+/**
+ * Collects the messages of an album. Telegram sends each file as an update of its own with a
+ * common `media_group_id`; they would otherwise be taken for separate messages, each opening a
+ * session of its own. An album is handed on once no message of it has come for `quietMs`.
+ */
+class Albums {
+  private readonly pending = new Map<string, Album>()
+  private readonly quietMs: number
+  private readonly done: (ctx: Context, messages: Message[]) => Promise<void>
+
+  constructor(
+    quietMs: number,
+    done: (ctx: Context, messages: Message[]) => Promise<void>,
+  ) {
+    this.quietMs = quietMs
+    this.done = done
+  }
+
+  add(ctx: Context, message: Message, groupId: string): void {
+    // Keyed by chat as well: identifiers of groups are not promised to differ between chats.
+    const key = `${String(message.chat.id)}:${groupId}`
+    const album = this.pending.get(key) ?? { ctx, messages: [] }
+    clearTimeout(album.timer)
+    album.messages.push(message)
+    album.timer = setTimeout(() => {
+      this.pending.delete(key)
+      const messages = album.messages.toSorted(
+        (a, b) => a.message_id - b.message_id,
+      )
+      this.done(album.ctx, messages).catch((error: unknown) => {
+        log.error('cannot hand on an album', { error })
+      })
+    }, this.quietMs)
+    album.timer.unref()
+    this.pending.set(key, album)
   }
 }
 
@@ -461,6 +552,7 @@ export function attachHandlers(
   bot: Bot,
   realms: Realms,
   sessions: Sessions,
+  albumQuietMs = ALBUM_QUIET_MS,
 ): void {
   const answer = (ctx: Context, markdown: string) => {
     const message = ctx.message
@@ -704,13 +796,25 @@ export function attachHandlers(
   })
 
   const accounts = new ServedAccounts(realms)
-  bot.on('message', async ctx => {
-    const realm = realms.ofAccount(ctx.message.chat.id)
+  const receiveAll = async (ctx: Context, messages: Message[]) => {
+    const [first] = messages
+    const realm = first ? realms.ofAccount(first.chat.id) : undefined
     if (!realm) return
-    const event = threadEvent(ctx.message)
-    if (event) log.info('thread service message', event)
-    const inbound = await toInbound(ctx, realm.config, ctx.message, accounts)
+    const inbound = await toInbound(ctx, realm.config, messages, accounts)
     if (inbound) await sessions.receive(inbound)
+  }
+  const albums = new Albums(albumQuietMs, receiveAll)
+  bot.on('message', async ctx => {
+    const { message } = ctx
+    if (!realms.ofAccount(message.chat.id)) return
+    const event = threadEvent(message)
+    if (event) log.info('thread service message', event)
+    // A message of an album waits for the rest of it; any other goes on at once.
+    if (message.media_group_id !== undefined) {
+      albums.add(ctx, message, message.media_group_id)
+      return
+    }
+    await receiveAll(ctx, [message])
   })
 }
 

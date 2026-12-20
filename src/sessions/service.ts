@@ -78,6 +78,8 @@ export interface InboundMessage {
   chatId: number
   threadId?: number
   messageId: number
+  /** The other messages that make up this one, as the rest of an album. */
+  alsoMessageIds?: number[]
   text: string
   replyToMessageId?: number
 }
@@ -492,13 +494,18 @@ export class Sessions {
         message.threadId,
         message.text,
       ))
-    this.store.bindMessage({
-      chat_id: message.chatId,
-      message_id: message.messageId,
-      session_id: session.id,
-      role: 'user',
-      claude_uuid: null,
-    })
+    // Every message of an album leads to the session: a reply to any of them is found there.
+    for (const messageId of [
+      message.messageId,
+      ...(message.alsoMessageIds ?? []),
+    ])
+      this.store.bindMessage({
+        chat_id: message.chatId,
+        message_id: messageId,
+        session_id: session.id,
+        role: 'user',
+        claude_uuid: null,
+      })
     this.dispatch(session, { text: message.text, origin: 'owner' })
   }
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 
 import type { MessageOrigin, Update } from 'grammy/types'
 
@@ -8,7 +9,7 @@ import type { Config } from '../src/config.ts'
 import type { Deployer } from '../src/deploy.ts'
 import { Limits } from '../src/limits.ts'
 import { createRealm, Realms } from '../src/realms.ts'
-import { Sessions } from '../src/sessions/service.ts'
+import { type InboundMessage, Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
 import { STATUS_REQUEST } from '../src/summary.ts'
 import {
@@ -238,6 +239,7 @@ async function receivingBot(
   configs: Config | Config[] = testConfig(),
   respond: (method: string, payload: Record<string, unknown>) => unknown = () =>
     true,
+  albumQuietMs?: number,
 ) {
   const store = new Store(':memory:')
   const realms = testRealms(configs)
@@ -252,8 +254,10 @@ async function receivingBot(
     realms,
   })
   const received: string[] = []
+  const inbounds: InboundMessage[] = []
   sessions.receive = inbound => {
     received.push(inbound.text)
+    inbounds.push(inbound)
     return Promise.resolve()
   }
   const bot = createBot({ realms, store })
@@ -269,8 +273,8 @@ async function receivingBot(
       result: respond(method, payload as Record<string, unknown>),
     } as never),
   )
-  attachHandlers(bot, realms, sessions)
-  return { bot, store, transport, received }
+  attachHandlers(bot, realms, sessions, albumQuietMs)
+  return { bot, store, transport, received, inbounds, config }
 }
 
 test('/cleanup reaches the assistant rephrased, and is refused in the thread of an executor', async () => {
@@ -1066,4 +1070,116 @@ test('a service message about a thread is told apart, without the name of the th
   const photo = photoInThread(90, 'caption').message
   assert.ok(photo)
   assert.equal(threadEvent(photo), undefined)
+})
+
+/** A photo of the primary account, one of an album when `groupId` is given. */
+function albumPhoto(
+  fileId: string,
+  groupId?: string,
+  caption?: string,
+  threadId?: number,
+): Update {
+  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, '')
+  if (update.message) {
+    delete update.message.text
+    if (caption !== undefined) update.message.caption = caption
+    update.message.photo = [
+      { file_id: fileId, file_unique_id: fileId, width: 90, height: 90 },
+    ]
+    if (groupId !== undefined) update.message.media_group_id = groupId
+    if (threadId !== undefined) {
+      update.message.message_thread_id = threadId
+      update.message.is_topic_message = true
+    }
+  }
+  return update
+}
+
+const pause = (ms: number) =>
+  new Promise<void>(resolve => {
+    setTimeout(resolve, ms)
+  })
+
+/** A bot that downloads a file whose content is its identifier, and waits `quietMs` for an album. */
+async function downloadingBot(quietMs = 20) {
+  const fixture = await receivingBot(
+    testConfig(),
+    (method, payload) =>
+      method === 'getFile'
+        ? {
+            file_id: payload.file_id,
+            file_unique_id: payload.file_id,
+            file_path: `photos/${String(payload.file_id)}`,
+          }
+        : true,
+    quietMs,
+  )
+  mkdirSync(fixture.config.paths.inbox, { recursive: true })
+  mock.method(globalThis, 'fetch', (url: string) =>
+    Promise.resolve(new Response(`content of ${url.split('/').at(-1) ?? ''}`)),
+  )
+  const saved = () =>
+    readdirSync(fixture.config.paths.inbox).toSorted((a, b) =>
+      a.localeCompare(b),
+    )
+  return { ...fixture, saved }
+}
+
+test('the photos of an album come as one message with the caption and every file', async context => {
+  context.after(() => {
+    mock.restoreAll()
+  })
+  const { bot, inbounds, config, saved } = await downloadingBot()
+  await bot.handleUpdate(albumPhoto('one', 'A'))
+  await bot.handleUpdate(albumPhoto('two', 'A', 'Check these services'))
+  await bot.handleUpdate(albumPhoto('three', 'A'))
+  assert.equal(inbounds.length, 0, 'the album waits for its last message')
+  await pause(150)
+
+  assert.equal(inbounds.length, 1)
+  const [inbound] = inbounds
+  assert.ok(inbound)
+  assert.equal(
+    inbound.text.match(/Check these services/g)?.length,
+    1,
+    'the caption comes once',
+  )
+  const paths = [...inbound.text.matchAll(/\[Attachment saved: (.+)\]/g)].map(
+    found => found[1] ?? '',
+  )
+  assert.equal(paths.length, 3)
+  assert.equal(
+    saved().length,
+    3,
+    'no file replaced another, though within one second',
+  )
+  assert.deepEqual(
+    paths.map(path => readFileSync(path, 'utf8')),
+    ['content of one', 'content of two', 'content of three'],
+    'in the order of sending',
+  )
+  assert.ok(paths.every(path => path.startsWith(config.paths.inbox)))
+  assert.equal(inbound.alsoMessageIds?.length, 2)
+})
+
+test('albums with different identifiers are not mixed, and a single photo does not wait', async context => {
+  context.after(() => {
+    mock.restoreAll()
+  })
+  const { bot, inbounds } = await downloadingBot()
+  await bot.handleUpdate(albumPhoto('a1', 'A', 'first album'))
+  await bot.handleUpdate(albumPhoto('b1', 'B', 'second album'))
+  await bot.handleUpdate(albumPhoto('a2', 'A'))
+  await bot.handleUpdate(albumPhoto('b2', 'B'))
+  await bot.handleUpdate(albumPhoto('b3', 'B'))
+  await bot.handleUpdate(albumPhoto('alone', undefined, 'alone'))
+  assert.equal(inbounds.length, 1, 'the single photo came at once')
+  assert.ok(inbounds[0]?.text.startsWith('alone'))
+  await pause(150)
+
+  assert.equal(inbounds.length, 3)
+  const first = inbounds.find(each => each.text.includes('first album'))
+  const second = inbounds.find(each => each.text.includes('second album'))
+  assert.equal(first?.text.match(/Attachment saved/g)?.length, 2)
+  assert.equal(second?.text.match(/Attachment saved/g)?.length, 3)
 })
