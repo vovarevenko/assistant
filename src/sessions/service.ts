@@ -2112,53 +2112,6 @@ export class Sessions {
     })
   }
 
-  /** Opens another session in the project of the current thread. */
-  async commandNew(message: InboundMessage, text: string): Promise<void> {
-    const current = this.sessionOf(message)
-    const reply: ChatTarget = {
-      chatId: message.chatId,
-      threadId: message.threadId,
-    }
-    if (!current?.project) {
-      await this.answerCommand(reply, t('new.notProject'))
-      return
-    }
-    let session: SessionRow
-    try {
-      session = await this.startExecutor({
-        project: current.project,
-        brief: text,
-        title: text || t('session.new'),
-        origin: 'owner',
-        chatId: message.chatId,
-      })
-    } catch (error) {
-      await this.answerCommand(
-        reply,
-        t('session.startFailed', { reason: reasonOf(error) }),
-        { failed: true },
-      )
-      return
-    }
-    const target = this.target(session)
-    if (target && !text) {
-      await this.transport.send(
-        target,
-        t('new.prompt', { project: current.project }),
-      )
-    }
-    const link =
-      session.thread_id !== null
-        ? this.transport.threadLink(session.thread_id)
-        : undefined
-    await this.answerCommand(
-      reply,
-      t('new.opened', {
-        session: link ? `[${session.title}](${link})` : session.title,
-      }),
-    )
-  }
-
   /** Branches a session off at the assistant message the command replies to. */
   async commandFork(message: InboundMessage, text: string): Promise<void> {
     const reply: ChatTarget = {

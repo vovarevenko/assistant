@@ -30,7 +30,6 @@ const COMMANDS = [
   'cleanup',
   'deploy',
   'sessions',
-  'new',
   'stop',
   'fork',
   'pin',
@@ -432,8 +431,8 @@ export class ReactionEmoji {
 }
 
 /**
- * The text after a command, as in `/new fix the footer`. grammY drops the name of the bot in
- * `/new@bot fix` and the line break of a text that starts on the next line.
+ * The text after a command, as in `/fork try it shorter`. grammY drops the name of the bot in
+ * `/fork@bot try` and the line break of a text that starts on the next line.
  */
 function commandText(ctx: Context): string {
   return typeof ctx.match === 'string' ? ctx.match.trim() : ''
@@ -505,11 +504,6 @@ export function attachHandlers(
     if (!message) return
     const stopped = await sessions.stop(message)
     await answer(ctx, t(stopped ? 'stop.stopping' : 'stop.idle'))
-  })
-  // A new session may wait for the clone of its project, and updates are handled one at a time.
-  bot.command('new', ctx => {
-    const message = ref(ctx)
-    if (message) inBackground(sessions.commandNew(message, commandText(ctx)))
   })
   bot.command('fork', async ctx => {
     const message = ref(ctx)

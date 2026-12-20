@@ -418,21 +418,6 @@ test('a fork is a new thread that resumes the source session at the chosen messa
   assert.deepEqual(transport.created, ['⑂ Plan'])
 })
 
-test('/new outside a project thread explains itself instead of guessing', async () => {
-  const { sessions, transport, store, home } = await setup()
-  store.createSession({
-    kind: 'assistant',
-    cwd: home.dir,
-    chatId: PRIMARY_ID,
-    threadId: 7,
-  })
-  await sessions.commandNew(
-    { chatId: PRIMARY_ID, threadId: 7, messageId: 1, text: '' },
-    '',
-  )
-  assert.equal(transport.sent.at(-1)?.markdown, t('new.notProject'))
-})
-
 test('Linear webhook signatures are verified against the raw body', () => {
   const body = Buffer.from('{"type":"AgentSessionEvent"}')
   const signature = createHmac('sha256', 'secret').update(body).digest('hex')
