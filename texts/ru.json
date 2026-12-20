@@ -5,6 +5,7 @@
   "session.brief": "Задача",
   "session.startFailed": "⚠️ Не удалось запустить сессию: {reason}",
   "session.startFailedNamed": "⚠️ Не удалось запустить сессию «{session}»: {reason}",
+  "session.notStarted": "Процесс сессии не запустился: {reason}",
 
   "turn.stopped": "Остановлено.",
   "turn.empty": "Готово, без текста.",

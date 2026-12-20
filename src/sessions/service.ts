@@ -569,8 +569,16 @@ export class Sessions {
   }
 
   async interrupt(sessionId: string): Promise<boolean> {
-    // Inputs that wait for a clone are dropped with the process they would start.
+    // Inputs that wait for a clone are dropped with the process they would start, and their turn
+    // ends stopped.
+    const waiting = this.awaitingClone.get(sessionId)
     const dropped = this.awaitingClone.delete(sessionId)
+    const session = this.store.getSession(sessionId)
+    if (waiting && waiting.size > 0 && session)
+      await this.endUntaken(session, [...waiting], {
+        interrupted: true,
+        text: '',
+      })
     const live = this.live.get(sessionId)
     if (!live?.busy) return dropped
     await live.interrupt()
@@ -632,7 +640,7 @@ export class Sessions {
       this.spawn(session).push(input)
       this.markRunning(session.id)
     } catch (error) {
-      this.startFailed(session, error)
+      this.startFailed(session, error, input)
     }
   }
 
@@ -661,27 +669,71 @@ export class Sessions {
       })
       return
     }
-    if (failure) this.startFailed(current, failure.error)
+    if (failure) this.startFailed(current, failure.error, input)
     else this.dispatch(current, input, true)
   }
 
   /**
    * Tells the thread of a session that its process could not start; a session without a thread,
-   * the thread of the session that started it.
+   * the thread of the session that started it. The input ends as a failed turn: a task of the
+   * tracker is reported and stops running.
    */
-  private startFailed(session: SessionRow, error: unknown): void {
+  private startFailed(
+    session: SessionRow,
+    error: unknown,
+    input: TurnInput,
+  ): void {
     log.error('cannot start session process', { session: session.id, error })
-    const target = this.reachable(session)
-    if (!target) return
     const reason = reasonOf(error)
-    void this.send(
-      target,
-      this.target(session)
-        ? t('session.startFailed', { reason })
-        : t('session.startFailedNamed', {
-            session: session.title || t('session.untitled'),
-            reason,
-          }),
+    const target = this.reachable(session)
+    if (target)
+      void this.send(
+        target,
+        this.target(session)
+          ? t('session.startFailed', { reason })
+          : t('session.startFailedNamed', {
+              session: session.title || t('session.untitled'),
+              reason,
+            }),
+      )
+    void this.endUntaken(session, [input], {
+      interrupted: false,
+      text: t('session.notStarted', { reason }),
+    })
+  }
+
+  /**
+   * Ends a turn no process took up: its process could not start, or the turn was stopped while
+   * it waited for the clone. It is recorded and heard by the listeners as any turn is, so the
+   * task of the tracker it runs gets its outcome. A stopping gateway keeps the inputs of a turn
+   * that could not start for the next start instead.
+   */
+  private async endUntaken(
+    session: SessionRow,
+    inputs: TurnInput[],
+    ended: { interrupted: boolean; text: string },
+  ): Promise<void> {
+    if ((this.stopping || this.draining) && !ended.interrupted) {
+      for (const input of inputs) this.defer(session, input)
+      return
+    }
+    const outcome: TurnOutcome = {
+      ok: false,
+      interrupted: ended.interrupted,
+      text: ended.text,
+      claudeUuid: null,
+      durationMs: 0,
+      inputs,
+      neverStarted: true,
+      historyNotice: false,
+    }
+    this.recordTurn(session, outcome)
+    await Promise.all(
+      this.listeners.map(listener =>
+        listener(session, outcome).catch((error: unknown) => {
+          log.error('turn listener failed', { session: session.id, error })
+        }),
+      ),
     )
   }
 

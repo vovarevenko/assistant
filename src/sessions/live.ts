@@ -67,6 +67,8 @@ export interface LiveSessionOptions {
   onClaudeSession(claudeSessionId: string, cwd: string): void
   onTurnEnd(outcome: TurnOutcome): Promise<void>
   onClosed(): void
+  /** Starts the process; the SDK's own `query` unless a test gives another. */
+  query?: typeof query
 }
 
 const DRAFT_INTERVAL_MS = 1_500
@@ -344,18 +346,23 @@ export class LiveSession {
   }
 
   private async run(): Promise<void> {
+    let failure = 'session process exited before the turn ended'
     try {
-      this.stream = query({ prompt: this.inputs(), options: this.opts.options })
+      const start = this.opts.query ?? query
+      this.stream = start({ prompt: this.inputs(), options: this.opts.options })
       for await (const message of this.stream) await this.handle(message)
     } catch (error) {
       log.error('session process failed', {
         session: this.opts.sessionId,
         error,
       })
-      if (this.inflight.length > 0) {
-        const reason = error instanceof Error ? error.message : String(error)
-        await this.endTurn(false, `session process failed: ${reason}`)
-      }
+      const reason = error instanceof Error ? error.message : String(error)
+      failure = `session process failed: ${reason}`
+    }
+    try {
+      // The process is gone and answers nothing more: what it was given, or had not taken yet,
+      // ends as a failed turn, or the session would wait for it for good.
+      if (this.busy) await this.failPending(failure)
     } finally {
       this.closed = true
       this.draft?.stop()
@@ -363,6 +370,20 @@ export class LiveSession {
       if (this.idleTimer) clearTimeout(this.idleTimer)
       this.opts.onClosed()
     }
+  }
+
+  /** Ends the inputs of a process that is gone as one failed turn. */
+  private async failPending(reason: string): Promise<void> {
+    if (this.inflight.length === 0) {
+      // The process died before it took any of them: the turn begins and ends here.
+      this.interrupted = false
+      this.turnStartedAt = Date.now()
+      this.answer = new TurnAnswer()
+      this.lastUuid = null
+      this.historyNotice = false
+    }
+    this.inflight.push(...this.queue.splice(0))
+    await this.endTurn(false, reason)
   }
 
   private async handle(message: SDKMessage): Promise<void> {
