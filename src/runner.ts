@@ -243,11 +243,12 @@ export class TaskRunner {
   ): Promise<void> {
     const { store, tasks, api, sessions, projects } = this.deps
     store.markTaskRunning(this.realm, task.id, true)
+    let linearSession = linearSessionId
     try {
       const { meta, body } = parseTask(task.description)
-      const linearSession =
-        linearSessionId ??
-        (await api.createAgentSession(task.id).catch(() => undefined))
+      linearSession ??= await api
+        .createAgentSession(task.id)
+        .catch(() => undefined)
       if (OPEN_STATES.has(task.state_type)) {
         await tasks.setState(task, 'started').catch((error: unknown) => {
           log.warn('cannot move task to started', {
@@ -303,12 +304,17 @@ export class TaskRunner {
         task: task.identifier,
         error,
       })
-      await this.notify(
-        t('task.startFailed', {
-          task: `[${task.identifier}](${task.url})`,
-          reason: error instanceof Error ? error.message : String(error),
-        }),
-      )
+      const text = t('task.startFailed', {
+        task: `[${task.identifier}](${task.url})`,
+        reason: error instanceof Error ? error.message : String(error),
+      })
+      if (linearSession)
+        await this.activity(linearSession, { type: 'error', body: text })
+      else
+        await api.createComment(task.id, text).catch((failure: unknown) => {
+          log.warn('linear comment failed', { error: failure })
+        })
+      await this.notify(text)
     }
   }
 

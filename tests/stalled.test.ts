@@ -12,14 +12,18 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk'
 
 import { Limits } from '../src/limits.ts'
+import type { AgentActivityContent, LinearApi } from '../src/linear/api.ts'
+import type { Projects } from '../src/projects.ts'
+import { TaskRunner } from '../src/runner.ts'
 import {
   LiveSession,
   type Silence,
   type TurnInput,
   type TurnOutcome,
 } from '../src/sessions/live.ts'
-import { Sessions } from '../src/sessions/service.ts'
+import { Sessions, type TurnListener } from '../src/sessions/service.ts'
 import { type SessionRow, Store, type TaskRow } from '../src/store.ts'
+import { Tasks } from '../src/tasks.ts'
 import { t } from '../src/texts.ts'
 import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
 
@@ -325,4 +329,85 @@ test('the turn of a background task that shows no sign of life is given up', asy
     undefined,
     'the owner watches a conversation and stops it',
   )
+})
+
+function runnerSetup(overrides: { sessions?: Partial<Sessions> } = {}) {
+  const config = testConfig()
+  const store = new Store(':memory:')
+  const notices: string[] = []
+  const activities: { session: string; content: AgentActivityContent }[] = []
+  const comments: string[] = []
+  const listeners: TurnListener[] = []
+  const sessions = {
+    onTurnEnd: (listener: TurnListener) => {
+      listeners.push(listener)
+    },
+    takeReport: () => undefined,
+    notify: (markdown: string) => {
+      notices.push(markdown)
+      return Promise.resolve(true)
+    },
+    ...overrides.sessions,
+  } as unknown as Sessions
+  const api = {
+    createAgentSession: () => Promise.resolve('linear-session-1'),
+    createAgentActivity: (session: string, content: AgentActivityContent) => {
+      activities.push({ session, content })
+      return Promise.resolve()
+    },
+    createComment: (_task: string, body: string) => {
+      comments.push(body)
+      return Promise.resolve()
+    },
+  } as unknown as LinearApi
+  const projects = {
+    get: (slug: string) => (slug === 'site' ? { slug } : undefined),
+  } as unknown as Projects
+  const tasks = new Tasks({ config, store, api, projects })
+  tasks.sync = () => Promise.resolve()
+  tasks.setState = task => Promise.resolve(task)
+  const runner = new TaskRunner({
+    config,
+    store,
+    tasks,
+    api,
+    sessions,
+    limits: new Limits(store),
+    projects,
+  })
+  const task = (id: string, description = ''): TaskRow =>
+    store.upsertTask({
+      realm: 'main',
+      id,
+      identifier: id.toUpperCase(),
+      title: id,
+      url: `https://linear.app/x/issue/${id}`,
+      description,
+      state_type: 'started',
+      team_id: 'team',
+      due_date: null,
+      linear_project_id: null,
+      updated_at: '2026-12-10T09:00:00.000Z',
+    })
+  return { store, runner, notices, activities, comments, task }
+}
+
+test('a task that cannot start is reported as failed in Linear and in the background', async () => {
+  const { store, runner, notices, activities, task } = runnerSetup({
+    sessions: {
+      startExecutor: () =>
+        Promise.reject(new Error('Cannot clone the repository')),
+    },
+  })
+  const row = task('a-1', '```assistant\nrun: now\nproject: site\n```')
+  await runner.start(row)
+  const after = store.getTask('main', row.id)
+  assert.equal(after?.running, 0)
+  assert.equal(after.last_outcome, 'failed')
+  const error = activities.find(({ content }) => content.type === 'error')
+  assert.equal(error?.session, 'linear-session-1')
+  assert.ok(error.content.type === 'error')
+  assert.match(error.content.body, /Cannot clone the repository/)
+  assert.equal(notices.length, 1)
+  assert.match(notices[0] ?? '', /Cannot clone the repository/)
 })
