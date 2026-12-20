@@ -253,11 +253,7 @@ export function sessionCard(
         `waits for session "${child.title}" (${shortId(child.id)}) that is still working`,
     ),
   ].filter(Boolean)
-  const pin = session.pinned
-    ? session.kind === 'executor'
-      ? 'pinned: the main thread of the project'
-      : 'pinned'
-    : 'not pinned'
+  const pin = session.pinned ? 'pinned' : 'not pinned'
   const where =
     session.chat_id === null ? 'background, no thread' : 'Telegram thread'
   let task = ''
@@ -499,7 +495,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
 
     tool(
       'project_create',
-      'Create a project: a folder in the workspace and a card. A regular project also gets a pinned thread named after it; a draft does not.',
+      'Create a project: a folder in the workspace and a card. The project gets no thread in Telegram: its work is discussed in the thread where the owner asked for it.',
       {
         slug: z
           .string()
@@ -520,7 +516,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
             'https URL of the git repository, if any: the gateway clones it into the empty project folder before the first executor starts',
           ),
       },
-      reply(async ({ slug, title, draft, notes, repo }) => {
+      reply(({ slug, title, draft, notes, repo }) => {
         const card = projects.create({
           slug,
           title,
@@ -528,20 +524,19 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           notes,
           repo,
         })
-        if (!draft) await sessions.ensureProjectThread(card, session)
         return `Project "${card.title}" created. Folder: ${card.dir}. Card: projects/${card.slug}.md`
       }),
     ),
     tool(
       'project_rename',
-      'Rename a project: its folder, card and main thread in Telegram. With `activate`, a draft becomes a regular project. With the same slug only the title changes, and an active project whose thread was deleted gets a new one.',
+      'Rename a project: its folder and card. With `activate`, a draft becomes a regular project. With the same slug only the title changes.',
       {
         slug: z.string(),
         new_slug: z.string(),
         title: z.string().optional(),
         activate: z.boolean().optional(),
       },
-      reply(async ({ slug, new_slug: newSlug, title, activate }) => {
+      reply(({ slug, new_slug: newSlug, title, activate }) => {
         const found =
           slug === newSlug ? projects.get(slug) : projects.rename(slug, newSlug)
         if (!found) throw new Error(`Project "${slug}" not found`)
@@ -551,19 +546,13 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
           status: activate ? ('active' as const) : found.status,
         }
         projects.save(card)
-        if (slug !== newSlug) await sessions.projectRenamed(realm, slug, card)
-        else if (card.title !== found.title) {
-          await sessions.projectRetitled(realm, card)
-        }
-        if (card.status === 'active') {
-          await sessions.ensureProjectThread(card, session)
-        }
+        if (slug !== newSlug) sessions.projectRenamed(realm, slug, card)
         return `The project is now "${card.title}" (${card.slug}), folder ${card.dir}.`
       }),
     ),
     tool(
       'project_update',
-      'Change fields of a project card; a new title also renames the main thread of the project in Telegram. The notes of a card are edited in its file, projects/<slug>.md.',
+      'Change fields of a project card. The notes of a card are edited in its file, projects/<slug>.md.',
       {
         slug: z.string(),
         title: z.string().optional(),
@@ -586,17 +575,13 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
             'Deploy command, run by the gateway after the owner confirms',
           ),
       },
-      reply(async ({ slug, ...fields }) => {
+      reply(({ slug, ...fields }) => {
         const card = projects.get(slug)
         if (!card) throw new Error(`Project "${slug}" not found`)
         const changed = Object.fromEntries(
           Object.entries(fields).filter(([, value]) => value !== undefined),
         )
-        const updated = { ...card, ...changed }
-        projects.save(updated)
-        if (updated.title !== card.title) {
-          await sessions.projectRetitled(realm, updated)
-        }
+        projects.save({ ...card, ...changed })
         return `Card of project ${slug} updated.`
       }),
     ),

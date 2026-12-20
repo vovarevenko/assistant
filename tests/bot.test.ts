@@ -273,7 +273,7 @@ async function receivingBot(
   return { bot, store, transport, received }
 }
 
-test('/cleanup reaches the assistant rephrased, and is refused in a project thread', async () => {
+test('/cleanup reaches the assistant rephrased, and is refused in the thread of an executor', async () => {
   const { bot, store, transport, received } = await receivingBot()
   store.createSession({
     kind: 'executor',
@@ -294,7 +294,7 @@ test('/cleanup reaches the assistant rephrased, and is refused in a project thre
   assert.equal(transport.sent.at(-1)?.markdown, t('cleanup.notAssistant'))
 })
 
-test('/status starts the assistant on the whole summary, and is refused in a project thread', async () => {
+test('/status starts the assistant on the whole summary, and is refused in the thread of an executor', async () => {
   const { bot, store, transport, received } = await receivingBot()
   store.createSession({
     kind: 'executor',
@@ -316,7 +316,7 @@ test('/status starts the assistant on the whole summary, and is refused in a pro
     'the gateway sends no part of its own: the summary is one message',
   )
 
-  // A project thread has no assistant to make the summary: only a pointer comes.
+  // The thread of an executor has no assistant to make the summary: only a pointer comes.
   await bot.handleUpdate(command('/status', 9))
   assert.equal(received.length, 1)
   assert.equal(transport.sent.at(-1)?.markdown, t('status.notAssistant'))
@@ -348,7 +348,7 @@ test('the text after /cleanup and /status reaches the assistant as a note of the
   assert.ok(note.startsWith(CLEANUP_REQUEST), 'the request comes first')
   assert.ok(note.endsWith('кроме темы про медиа'))
 
-  // A project thread refuses the command with a note as it does without one.
+  // The thread of an executor refuses the command with a note as it does without one.
   await bot.handleUpdate(command('/status только почта', 9))
   assert.equal(received.length, 4)
   assert.equal(transport.sent.at(-1)?.markdown, t('status.notAssistant'))

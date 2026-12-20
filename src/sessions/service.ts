@@ -1417,37 +1417,6 @@ export class Sessions {
     return session
   }
 
-  /**
-   * The pinned thread named after the project, where the owner talks to the project directly.
-   * It opens in the chat of the session that asked for it, or in the primary chat of its realm.
-   */
-  async ensureProjectThread(
-    card: ProjectCard,
-    asker: SessionRow,
-  ): Promise<SessionRow | undefined> {
-    const realm = this.realmOf(asker)
-    const chatId = asker.chat_id ?? realm.config.telegram.primaryUserId
-    const existing = this.store.findProjectMainSession(card.slug, chatId)
-    if (existing) return existing
-    const cwd = this.projectDir(realm, card)
-    // The title of a session goes into every prompt of the realm; a card's title has no limit.
-    const title = clip(card.title, TITLE_LIMIT)
-    const threadId = await this.transport.createThread(chatId, title)
-    if (threadId === undefined) return undefined
-    return this.store.createSession({
-      kind: 'executor',
-      realm: realm.key,
-      project: card.slug,
-      cwd,
-      title,
-      chatId,
-      threadId,
-      pinned: true,
-      model: card.model ?? null,
-      effort: card.effort ?? null,
-    })
-  }
-
   /** The session with its folder checked and followed to where it leads. */
   private inCheckedFolder(realm: Realm, session: SessionRow): SessionRow {
     const cwd = this.projectDir(realm, {
@@ -1460,12 +1429,8 @@ export class Sessions {
     return { ...session, cwd }
   }
 
-  /** Follows a project rename: sessions point at the new folder, the main thread gets the new title. */
-  async projectRenamed(
-    realm: string,
-    oldSlug: string,
-    card: ProjectCard,
-  ): Promise<void> {
+  /** Follows a project rename: sessions of the project point at its new folder. */
+  projectRenamed(realm: string, oldSlug: string, card: ProjectCard): void {
     const own = this.realms.get(realm)
     if (!own) throw new SessionError(`Realm "${realm}" is not configured`)
     const dir = this.projectDir(own, card)
@@ -1474,25 +1439,6 @@ export class Sessions {
       .listSessions(realm)
       .filter(candidate => candidate.project === card.slug)
     for (const session of sessions) this.live.get(session.id)?.close()
-    await this.projectRetitled(realm, card)
-  }
-
-  /** Gives the main thread of a project, in every chat that has one, the title of its card. */
-  async projectRetitled(realm: string, card: ProjectCard): Promise<void> {
-    const chats = new Set(
-      this.store
-        .listSessions(realm)
-        .filter(session => session.project === card.slug && session.pinned)
-        .flatMap(session =>
-          session.chat_id === null ? [] : [session.chat_id],
-        ),
-    )
-    await Promise.all(
-      [...chats].map(async chatId => {
-        const main = this.store.findProjectMainSession(card.slug, chatId)
-        if (main) await this.rename(main.id, card.title)
-      }),
-    )
   }
 
   /**
@@ -1671,7 +1617,7 @@ export class Sessions {
     if (!session) return
     const clean = clip(title, TITLE_LIMIT)
     const prefix =
-      session.kind === 'executor' && session.project && !session.pinned
+      session.kind === 'executor' && session.project
         ? `${session.project} · `
         : ''
     const full =

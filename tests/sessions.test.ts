@@ -585,7 +585,7 @@ test('a session card shows its state and the end of a long last answer', async (
     busyChildren: [],
   }
   const card = sessionCard(row, idle, undefined, 30, now)
-  assert.match(card, /pinned: the main thread of the project/)
+  assert.match(card, /executor, project blog; Telegram thread; pinned/)
   assert.match(card, /- idle/)
   assert.match(card, /task closed or no longer delegated/)
   assert.match(card, /last turn: ok, 24 h ago/)
@@ -1142,14 +1142,6 @@ test('a project card cannot lead an executor into the folders of another realm',
         origin: 'assistant',
         parent,
       }),
-      SessionError,
-      slug,
-    )
-    const card = other.projects.get(slug)
-    assert.ok(card)
-    // oxlint-disable-next-line no-await-in-loop -- one attempt after another
-    await assert.rejects(
-      sessions.ensureProjectThread(card, parent),
       SessionError,
       slug,
     )
@@ -2653,7 +2645,7 @@ test('a clone takes the place of the empty project folder and never follows what
   assert.ok(lstatSync(join(workspace, 'linked')).isSymbolicLink())
 })
 
-test('the first message in the thread of a project waits for the clone of its repository', async () => {
+test('the first message to an executor waits for the clone of its repository', async () => {
   const { sessions, store, main, transport } = await setupRealms()
   // The real dispatch: a clone that fails never starts Claude Code.
   sessions.dispatch = Sessions.prototype.dispatch.bind(sessions)

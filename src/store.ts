@@ -22,7 +22,7 @@ export interface SessionRow {
   claude_session_id: string | null
   title: string
   status: SessionStatus
-  /** 1 = exempt from the idle time-to-live (project main threads, the background thread). */
+  /** 1 = exempt from the idle time-to-live (the background thread, sessions the owner pinned). */
   pinned: number
   model: string | null
   effort: string | null
@@ -462,22 +462,6 @@ export class Store {
        ORDER BY created_at DESC LIMIT 1`,
       realm,
       linearSessionId,
-    )
-  }
-
-  /**
-   * The pinned main session of a project in a chat: the thread named after the project. Sessions
-   * created within one millisecond keep the order they were inserted in.
-   */
-  findProjectMainSession(
-    project: string,
-    chatId: number,
-  ): SessionRow | undefined {
-    return this.get<SessionRow>(
-      `SELECT * FROM sessions WHERE project = ? AND chat_id = ? AND pinned = 1 AND status != 'deleted'
-       ORDER BY created_at ASC, rowid ASC LIMIT 1`,
-      project,
-      chatId,
     )
   }
 

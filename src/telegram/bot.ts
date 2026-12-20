@@ -526,7 +526,7 @@ export function attachHandlers(
     return undefined
   })
 
-  // Skills of the assistant are not loaded in a project thread: there an executor works.
+  // Skills of the assistant are not loaded in the thread of an executor.
   bot.command('cleanup', async ctx => {
     const message = ref(ctx)
     if (!message) return undefined
