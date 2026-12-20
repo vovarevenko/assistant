@@ -65,6 +65,8 @@ export class TaskRunner {
   private syncedAt = 0
   private ticking = false
   private limitNoticeSent = false
+  /** Tasks being started: marked running before their session exists. */
+  private readonly starting = new Set<string>()
 
   constructor(deps: RunnerDeps) {
     this.deps = deps
@@ -92,12 +94,17 @@ export class TaskRunner {
 
       const due: TaskRow[] = []
       const idle: TaskRow[] = []
+      const lost: TaskRow[] = []
       for (const task of tasks.list()) {
-        if (task.running) continue
+        if (task.running) {
+          if (this.isLost(task)) lost.push(task)
+          continue
+        }
         const decision = this.decision(task, now)
         if (decision === 'run') due.push(task)
         else if (decision === 'idle') idle.push(task)
       }
+      await Promise.all(lost.map(task => this.releaseLost(task)))
       if (due.length > 0) {
         if (!canRunBackground(limits.current(), config.limits, now)) {
           await this.noticeLimit(due.length)
@@ -129,6 +136,37 @@ export class TaskRunner {
     return decision.action === 'run' || decision.action === 'idle'
       ? decision.action
       : 'none'
+  }
+
+  /**
+   * A task marked running that has no session to report its run: the session of the run was
+   * deleted before its turn ended, say. Nothing would ever end its run. Sessions of earlier runs
+   * have their run reported; one with a turn in progress reports when the turn ends.
+   */
+  private isLost(task: TaskRow): boolean {
+    if (this.starting.has(task.id)) return false
+    return !this.deps.store
+      .listSessions(this.realm)
+      .some(
+        session =>
+          session.task_id === task.id &&
+          (session.task_run === '' || session.status === 'running'),
+      )
+  }
+
+  /** Ends the run of a lost task as failed and says so in Linear and in the background thread. */
+  private async releaseLost(task: TaskRow): Promise<void> {
+    const { store, api } = this.deps
+    store.markTaskRun(this.realm, task.id, 'failed')
+    log.warn('running task has no session', {
+      realm: this.realm,
+      task: task.identifier,
+    })
+    const text = t('task.lost', { task: `[${task.identifier}](${task.url})` })
+    await api.createComment(task.id, text).catch((error: unknown) => {
+      log.warn('linear comment failed', { error })
+    })
+    await this.notify(text)
   }
 
   /** A message from the gateway to the primary account of the realm. */
@@ -243,6 +281,7 @@ export class TaskRunner {
   ): Promise<void> {
     const { store, tasks, api, sessions, projects } = this.deps
     store.markTaskRunning(this.realm, task.id, true)
+    this.starting.add(task.id)
     let linearSession = linearSessionId
     try {
       const { meta, body } = parseTask(task.description)
@@ -315,6 +354,8 @@ export class TaskRunner {
           log.warn('linear comment failed', { error: failure })
         })
       await this.notify(text)
+    } finally {
+      this.starting.delete(task.id)
     }
   }
 

@@ -411,3 +411,30 @@ test('a task that cannot start is reported as failed in Linear and in the backgr
   assert.equal(notices.length, 1)
   assert.match(notices[0] ?? '', /Cannot clone the repository/)
 })
+
+test('a running task whose session is gone is taken off as failed', async () => {
+  const { store, runner, notices, comments, task } = runnerSetup()
+  const lost = task('a-2', '```assistant\nrun: manual\n```')
+  store.markTaskRunning('main', lost.id, true)
+  const working = task('a-3', '```assistant\nrun: manual\n```')
+  store.markTaskRunning('main', working.id, true)
+  store.createSession({ kind: 'assistant', cwd: '/home', taskId: working.id })
+  // A session of an earlier run has its run reported: it does not keep the current one.
+  const earlier = task('a-4', '```assistant\nrun: manual\n```')
+  store.markTaskRunning('main', earlier.id, true)
+  const old = store.createSession({
+    kind: 'assistant',
+    cwd: '/home',
+    taskId: earlier.id,
+  })
+  store.updateSession(old.id, { task_run: 'done' })
+
+  await runner.tick()
+  assert.equal(store.getTask('main', lost.id)?.running, 0)
+  assert.equal(store.getTask('main', lost.id)?.last_outcome, 'failed')
+  assert.equal(store.getTask('main', working.id)?.running, 1)
+  assert.equal(store.getTask('main', earlier.id)?.running, 0)
+  assert.equal(notices.length, 2)
+  assert.equal(comments.length, 2)
+  assert.match(notices[0] ?? '', /A-2|A-4/)
+})
