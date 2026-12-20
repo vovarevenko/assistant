@@ -14,12 +14,16 @@ import type {
 import { Limits } from '../src/limits.ts'
 import {
   LiveSession,
+  type Silence,
   type TurnInput,
   type TurnOutcome,
 } from '../src/sessions/live.ts'
 import { Sessions } from '../src/sessions/service.ts'
 import { type SessionRow, Store, type TaskRow } from '../src/store.ts'
-import { FakeTransport, testConfig, testRealms } from './helpers.ts'
+import { t } from '../src/texts.ts'
+import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
+
+const MINUTE = 60_000
 
 /** A stand-in for the SDK's `query`: the process is whatever `body` makes of its inputs. */
 function fakeQuery(
@@ -117,6 +121,52 @@ test('a process that exits in the middle of a turn without a result ends the tur
   assert.equal(outcome.neverStarted, false)
   assert.deepEqual(outcome.inputs, [brief])
   assert.match(outcome.text, /exited before the turn ended/)
+})
+
+test('a silent process is measured from its last sign of life and killed when given up', async () => {
+  let owner = false
+  const { promise: init, resolve: started } = Promise.withResolvers<undefined>()
+  const { live, ended, abort } = liveOn(
+    fakeQuery(async function* hangs(prompt, signal) {
+      const inputs = prompt[Symbol.asyncIterator]()
+      await inputs.next()
+      yield {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'claude-1',
+        cwd: '/work',
+      } as SDKMessage
+      started(undefined)
+      await new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          reject(new Error('Claude Code process aborted by user'))
+        })
+      })
+    }),
+    () => owner,
+  )
+  assert.equal(live.silence(), undefined, 'a process with nothing to do')
+  live.start()
+  const before = Date.now()
+  live.push(brief)
+  await init
+  const later = (minutes: number): Silence | undefined =>
+    live.silence(before + minutes * MINUTE)
+  assert.equal(later(10)?.started, true)
+  assert.ok((later(10)?.ms ?? 0) >= 9 * MINUTE)
+
+  // A wait for the owner's button is no silence, and the silence after it counts from its end.
+  owner = true
+  assert.equal(later(20), undefined)
+  owner = false
+  assert.ok((later(21)?.ms ?? 0) <= MINUTE)
+
+  live.abandon('given up')
+  assert.equal(abort.signal.aborted, true)
+  const outcome = await ended
+  assert.equal(outcome.ok, false)
+  assert.equal(outcome.text, 'given up')
+  assert.deepEqual(outcome.inputs, [brief])
 })
 
 async function setupSessions() {
@@ -229,3 +279,50 @@ test('a task stopped while it waits for the clone ends its turn as stopped', asy
 })
 
 /** A stand-in for a process: how long it has been silent, and the reason it was given up with. */
+interface FakeProcess {
+  busy: boolean
+  isClosed: boolean
+  silence: () => Silence | undefined
+  abandon: (reason: string) => void
+  abandoned?: string
+}
+
+test('the turn of a background task that shows no sign of life is given up', async () => {
+  const { sessions, store, realms, task } = await setupSessions()
+  const { live } = sessions as unknown as { live: Map<string, FakeProcess> }
+  const open = (silence: Silence, taskId?: string): FakeProcess => {
+    const row = store.createSession({
+      kind: 'assistant',
+      cwd: realms.main.home.dir,
+      chatId: taskId ? null : PRIMARY_ID,
+      threadId: taskId ? null : live.size + 1,
+      taskId: taskId ?? null,
+    })
+    const process: FakeProcess = {
+      busy: true,
+      isClosed: false,
+      silence: () => silence,
+      abandon: reason => {
+        process.abandoned = reason
+      },
+    }
+    live.set(row.id, process)
+    return process
+  }
+  const unstarted = open({ ms: 6 * MINUTE, started: false }, task('a').id)
+  const starting = open({ ms: 4 * MINUTE, started: false }, task('b').id)
+  const silent = open({ ms: 31 * MINUTE, started: true }, task('c').id)
+  const working = open({ ms: 20 * MINUTE, started: true }, task('d').id)
+  const conversation = open({ ms: 120 * MINUTE, started: true })
+
+  assert.equal(sessions.abandonStalled().length, 2)
+  assert.equal(unstarted.abandoned, t('session.noStart', { minutes: 5 }))
+  assert.equal(silent.abandoned, t('session.silent', { minutes: 30 }))
+  assert.equal(starting.abandoned, undefined)
+  assert.equal(working.abandoned, undefined)
+  assert.equal(
+    conversation.abandoned,
+    undefined,
+    'the owner watches a conversation and stops it',
+  )
+})

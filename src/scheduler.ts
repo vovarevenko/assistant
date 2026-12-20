@@ -29,11 +29,15 @@ function guarded(name: string, job: () => Promise<unknown>): () => void {
 }
 
 /**
- * The gateway's clock. Three periodic jobs: start due tasks, commit and push the home
- * repositories, delete expired sessions and the old files of the temporary folders. Returns a function that stops them.
+ * The gateway's clock. Three periodic jobs: give up on background turns that show no sign of
+ * life and start due tasks, commit and push the home repositories, delete expired sessions and
+ * the old files of the temporary folders. Returns a function that stops them.
  */
 export function startScheduler(deps: SchedulerDeps): () => void {
-  const tick = guarded('task tick', () => deps.trackers.tick())
+  const tick = guarded('task tick', () => {
+    deps.sessions.abandonStalled()
+    return deps.trackers.tick()
+  })
   const sync = guarded('home sync', () =>
     Promise.all(deps.homes.map(home => home.sync())),
   )

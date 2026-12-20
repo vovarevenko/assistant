@@ -71,6 +71,13 @@ export interface LiveSessionOptions {
   query?: typeof query
 }
 
+/** How long a process has kept silent while it has inputs to answer (see `LiveSession.silence`). */
+export interface Silence {
+  ms: number
+  /** Whether the process has reported its start: a process that never did may not be running at all. */
+  started: boolean
+}
+
 const DRAFT_INTERVAL_MS = 1_500
 /** Telegram shows the typing indicator for about 5 seconds: it is renewed a little sooner. */
 const TYPING_INTERVAL_MS = 4_000
@@ -216,6 +223,10 @@ export class LiveSession {
   private answer = new TurnAnswer()
   private lastUuid: string | null = null
   private claudeSessionId: string | null = null
+  /** Since when the process has said nothing while it has inputs to answer. */
+  private quietSince = Date.now()
+  /** Why the gateway gave up on the process: the reason its pending turn fails with. */
+  private abandoned: string | undefined
 
   constructor(opts: LiveSessionOptions) {
     this.opts = opts
@@ -237,6 +248,7 @@ export class LiveSession {
     if (this.closed) throw new Error('session process is closed')
     if (this.idleTimer) clearTimeout(this.idleTimer)
     this.idleTimer = null
+    if (!this.busy) this.quietSince = Date.now()
     this.queue.push(input)
     this.wake?.()
   }
@@ -248,6 +260,34 @@ export class LiveSession {
     await this.stream?.interrupt().catch((error: unknown) => {
       log.warn('interrupt failed', { session: this.opts.sessionId, error })
     })
+  }
+
+  /**
+   * How long the process has given no sign of life while it has inputs to answer; `undefined`
+   * when it has none, or while its turn waits for the owner: that wait is no silence of the
+   * process, and the silence after it counts from its end.
+   */
+  silence(now: number = Date.now()): Silence | undefined {
+    if (!this.busy || this.closed) return undefined
+    if (this.opts.waitsForOwner?.()) {
+      this.quietSince = now
+      return undefined
+    }
+    return { ms: now - this.quietSince, started: this.started }
+  }
+
+  /**
+   * Gives up on a process that does not answer: it is killed, and what it was given ends as a
+   * failed turn with this reason.
+   */
+  abandon(reason: string): void {
+    if (this.abandoned !== undefined || this.closed) return
+    this.abandoned = reason
+    log.warn('session process abandoned', {
+      session: this.opts.sessionId,
+      reason,
+    })
+    this.opts.options.abortController?.abort()
   }
 
   /** Ends the input stream: the process finishes and exits. */
@@ -362,7 +402,7 @@ export class LiveSession {
     try {
       // The process is gone and answers nothing more: what it was given, or had not taken yet,
       // ends as a failed turn, or the session would wait for it for good.
-      if (this.busy) await this.failPending(failure)
+      if (this.busy) await this.failPending(this.abandoned ?? failure)
     } finally {
       this.closed = true
       this.draft?.stop()
@@ -387,6 +427,7 @@ export class LiveSession {
   }
 
   private async handle(message: SDKMessage): Promise<void> {
+    this.quietSince = Date.now()
     switch (message.type) {
       case 'system':
         if (message.subtype === 'init') {

@@ -238,6 +238,14 @@ const DEFERRED_KEY = 'deferred'
  */
 const DEPLOY_GRACE_MS = 10_000
 const MINUTE_MS = 60_000
+/**
+ * How long the process of a background task may stay silent before the gateway gives up on it:
+ * one that has not reported its start (Claude Code does within seconds), and one that has. A
+ * foreground command of Claude Code runs for 10 minutes at most, and a turn waiting for the
+ * owner's button is not silent.
+ */
+const START_SILENCE_MS = 5 * MINUTE_MS
+const TURN_SILENCE_MS = 30 * MINUTE_MS
 
 /** An input handed to a session; kept on disk while it waits for a restart. */
 export interface PendingInput {
@@ -735,6 +743,34 @@ export class Sessions {
         }),
       ),
     )
+  }
+
+  /**
+   * Gives up on the turns of background tasks whose process shows no sign of life: one that has
+   * not started `START_SILENCE_MS` after it got its input, or one silent for `TURN_SILENCE_MS`.
+   * Nobody watches such a turn, and its task would stay running until the gateway restarts. The
+   * process is killed, and the turn ends as failed with the reason. Returns the sessions given up.
+   */
+  abandonStalled(now: number = Date.now()): string[] {
+    if (this.stopping) return []
+    const abandoned: string[] = []
+    for (const [id, live] of this.live) {
+      const silence = live.silence(now)
+      if (!silence) continue
+      const limit = silence.started ? TURN_SILENCE_MS : START_SILENCE_MS
+      if (silence.ms < limit) continue
+      const session = this.store.getSession(id)
+      const task = session?.task_id
+        ? this.store.getTask(session.realm, session.task_id)
+        : undefined
+      if (!task?.running) continue
+      const minutes = Math.round(limit / MINUTE_MS)
+      live.abandon(
+        t(silence.started ? 'session.silent' : 'session.noStart', { minutes }),
+      )
+      abandoned.push(id)
+    }
+    return abandoned
   }
 
   private busyExecutors(): number {

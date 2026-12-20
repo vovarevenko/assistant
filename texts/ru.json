@@ -6,6 +6,8 @@
   "session.startFailed": "⚠️ Не удалось запустить сессию: {reason}",
   "session.startFailedNamed": "⚠️ Не удалось запустить сессию «{session}»: {reason}",
   "session.notStarted": "Процесс сессии не запустился: {reason}",
+  "session.noStart": "Процесс Claude Code не подал признаков жизни за {minutes} мин после запуска, и шлюз его остановил.",
+  "session.silent": "Процесс Claude Code молчал {minutes} мин посреди хода, и шлюз его остановил.",
 
   "turn.stopped": "Остановлено.",
   "turn.empty": "Готово, без текста.",
