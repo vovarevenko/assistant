@@ -1888,10 +1888,11 @@ export class Sessions {
     if (wait.awaited.length === 0)
       return t('restart.deferredElsewhere', { minutes })
     const threadLink = (threadId: number) => this.transport.threadLink(threadId)
+    const sessions = this.store.listSessions(session.realm)
     return t('restart.deferred', {
       minutes,
       threads: wait.awaited
-        .map(row => threadName(row, { threadLink }))
+        .map(row => threadName(row, { threadLink, sessions }))
         .join(', '),
     })
   }

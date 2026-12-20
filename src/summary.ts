@@ -119,16 +119,33 @@ function dateLine(now: number, timezone: string, language: string): string {
   return `${day}, ${weekday}`
 }
 
-/** A link to the thread of a session, or its title in guillemets when there is no link. */
+/**
+ * The thread where the owner follows a session: its own, else, for an executor without one, the
+ * thread of the session that started it, which hears its reports. Undefined when neither has one.
+ */
+function threadOf(
+  session: SessionRow,
+  sessions: SessionRow[] | undefined,
+): number | undefined {
+  if (session.thread_id !== null) return session.thread_id
+  if (session.chat_id !== null || !session.parent_id) return undefined
+  return (
+    sessions?.find(row => row.id === session.parent_id)?.thread_id ?? undefined
+  )
+}
+
+/**
+ * The title of a session as a link to the thread where the owner follows it, or in guillemets
+ * when there is no link. `sessions` lets an executor without a thread link to the thread of the
+ * session that started it.
+ */
 export function threadName(
   session: SessionRow,
-  input: Pick<QuickSummaryInput, 'threadLink'>,
+  input: Pick<QuickSummaryInput, 'threadLink'> & { sessions?: SessionRow[] },
 ): string {
   const title = session.title || t('session.untitled')
-  const link =
-    session.thread_id === null
-      ? undefined
-      : input.threadLink?.(session.thread_id)
+  const threadId = threadOf(session, input.sessions)
+  const link = threadId === undefined ? undefined : input.threadLink?.(threadId)
   return link ? `[${title}](${link})` : t('summary.thread', { title })
 }
 

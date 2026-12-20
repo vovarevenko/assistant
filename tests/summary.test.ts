@@ -457,6 +457,34 @@ test('the work block lists running sessions with minutes, then queued ones, afte
   )
 })
 
+test('an executor without a thread links to the thread of the session that started it', () => {
+  const store = new Store(':memory:')
+  const talk = sessionAsking(store, 'Сайт', '', { threadId: 8 })
+  store.updateSession(talk.id, { turn_status: '' })
+  const quiet = store.createSession({
+    kind: 'executor',
+    cwd: '/w',
+    title: 'blog · шапка',
+    parentId: talk.id,
+  })
+  const orphan = executor(store, 'blog · подвал')
+  const text = summary({
+    sessions: [store.getSession(talk.id) ?? talk, quiet, orphan],
+    threadLink: link,
+    work: session => ({
+      running: session.kind === 'executor',
+      queued: false,
+    }),
+  })
+  assert.equal(
+    text,
+    [
+      '18 декабря, пятница',
+      'В работе:\n• [blog · шапка](https://t.me/bot/8)\n• «blog · подвал»',
+    ].join('\n\n'),
+  )
+})
+
 test('every item of every block carries a bullet and no number: the skill numbers the whole summary', () => {
   const store = new Store(':memory:')
   const asking = sessionAsking(store, 'Черновики', 'выложить?')
