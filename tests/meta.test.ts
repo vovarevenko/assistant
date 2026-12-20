@@ -231,7 +231,42 @@ test('the summary of a task is the first paragraph of its text, short and plain'
   )
   assert.equal(taskSummary('```sh\nunclosed'), '')
   assert.equal(taskSummary(null), '')
-  const long = taskSummary('word '.repeat(100))
-  assert.ok(long.length <= 201)
-  assert.ok(long.endsWith('word…'))
+})
+
+const sentence = (word: string) => `${`${word} `.repeat(9)}${word}.`
+
+test('the summary of a task is whole sentences: the first one always, the next ones while they fit', () => {
+  const [a = '', b = '', c = '', d = ''] = [
+    'Alpha',
+    'Beta',
+    'Gamma',
+    'Delta',
+  ].map(sentence)
+  const text = [a, b, c, d].join(' ')
+  // Four sentences of 59 characters: 200 holds three of them, 130 two.
+  assert.equal(taskSummary(text, 200), `${a} ${b} ${c}`)
+  assert.equal(taskSummary(text, 130), `${a} ${b}`)
+  // The first sentence is never cut, however long.
+  const long = `${'word '.repeat(100)}end. Short one.`
+  assert.equal(taskSummary(long), `${'word '.repeat(100)}end.`)
+  assert.equal(
+    taskSummary('Одно. Два! Три? Четыре…'),
+    'Одно. Два! Три? Четыре…',
+  )
+  for (const summary of [taskSummary(text, 10), taskSummary(long, 10)])
+    assert.ok(!summary.includes('…'))
+  // A stop inside a word or before a lower-case word does not end a sentence.
+  assert.equal(
+    taskSummary('Use e.g. the cache, v1.2 or т.е. кэш. Done.'),
+    'Use e.g. the cache, v1.2 or т.е. кэш. Done.',
+  )
+})
+
+test('the summary of a task marks file names as code, so Telegram does not make links of them', () => {
+  assert.equal(
+    taskSummary(
+      'Update `services.md` and docs/backup.md, then **README.md**. See https://example.com/a.md for v1.2.3 (e.g. notes.txt).',
+    ),
+    'Update `services.md` and `docs/backup.md`, then **`README.md`**. See https://example.com/a.md for v1.2.3 (e.g. `notes.txt`).',
+  )
 })

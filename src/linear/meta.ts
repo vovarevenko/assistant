@@ -47,13 +47,26 @@ const TRUE_WORDS = new Set(['yes', 'true', 'on'])
 
 export const DEFAULT_META: TaskMeta = { run: 'now', report: 'important' }
 
+/** Where a sentence ends: a stop, then a space and a capital letter, a digit or an opening mark. */
+const SENTENCE_END = /(?<=[.!?…]["'»)\]]*)\s+(?=[\p{Lu}\p{N}"«([])/u
+/** A word that Telegram takes for a link: a file name with an extension, with or without a path. */
+const FILE_NAME =
+  /^[\p{L}\p{N}_@~+./-]*[\p{L}\p{N}_@~+-]\.[A-Za-z][A-Za-z0-9]*$/u
+/** What sits around a word and is not a part of it. */
+const AROUND = /^([\s"'«([*_]*)(.*?)([\s"'»)\]*_.,;:!?…]*)$/u
+
 /**
  * A short summary of what a task is about: the first paragraph of its human-written text,
- * without code blocks and the settings block, flattened to one line and cut at a word.
+ * without code blocks and the settings block, flattened to one line. It is whole sentences:
+ * the first one always, even a long one, then the next ones while they fit in `limit`. A
+ * sentence is never cut, so the summary never ends in an ellipsis.
+ *
+ * File names and paths are marked as code: Telegram makes a link of `services.md`, because
+ * `.md` is a domain, and code is the one thing it leaves alone.
  */
 export function taskSummary(
   description: string | null | undefined,
-  limit = 200,
+  limit = 300,
 ): string {
   const { body } = parseTask(description)
   const text = body
@@ -75,10 +88,28 @@ export function taskSummary(
           .trim(),
       )
       .find(part => part !== '') ?? ''
-  if (paragraph.length <= limit) return paragraph
-  const cut = paragraph.slice(0, limit)
-  const space = cut.lastIndexOf(' ')
-  return `${(space > limit / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/u, '')}…`
+  const [first = '', ...rest] = paragraph.split(SENTENCE_END)
+  let summary = first
+  for (const sentence of rest) {
+    if (summary.length + 1 + sentence.length > limit) break
+    summary += ` ${sentence}`
+  }
+  return markFileNames(summary)
+}
+
+/** Wraps every file name and path of a line in backticks. */
+function markFileNames(line: string): string {
+  return line
+    .split(' ')
+    .map(word => {
+      const [, before = '', core = '', after = ''] = AROUND.exec(word) ?? []
+      const isUrl = /^[a-z][a-z0-9+.-]*:\/\//iu.test(core)
+      const isAbbreviation = /^(?:e\.g|i\.e)$/iu.test(core)
+      return FILE_NAME.test(core) && !isUrl && !isAbbreviation
+        ? `${before}\`${core}\`${after}`
+        : word
+    })
+    .join(' ')
 }
 
 /** Splits an issue description into the task settings and the human-written text. */

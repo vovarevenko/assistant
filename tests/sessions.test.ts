@@ -302,7 +302,7 @@ test('the thread of a task opens with a line about the task, before the first co
     title: 'Fix the footer',
     url: 'https://linear.app/ws/issue/AI-68/fix-the-footer',
     description:
-      'The footer overlaps the text on phones.\n\n```assistant\nrun: now\n```',
+      'The footer overlaps the text on phones. It is styled in footer.css. The third sentence is here too.\n\n```assistant\nrun: now\n```',
     state_type: 'started',
     team_id: 'team',
     due_date: null,
@@ -341,7 +341,7 @@ test('the thread of a task opens with a line about the task, before the first co
   })
   assert.equal(
     intro.markdown,
-    '📌 [AI-68 Fix the footer](https://linear.app/ws/issue/AI-68/fix-the-footer)\nThe footer overlaps the text on phones.',
+    '📌 [AI-68 Fix the footer](https://linear.app/ws/issue/AI-68/fix-the-footer)\nThe footer overlaps the text on phones. It is styled in `footer.css`. The third sentence is here too.',
   )
   assert.ok(request?.options?.buttons)
   abort.abort()
