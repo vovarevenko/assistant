@@ -288,7 +288,6 @@ export class TaskRunner {
           model: meta.model,
           effort: meta.effort,
           ultracode: meta.ultracode,
-          background: true,
           origin: 'scheduler',
           taskId: task.id,
           linearSessionId: linearSession,

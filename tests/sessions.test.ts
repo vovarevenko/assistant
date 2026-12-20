@@ -185,56 +185,35 @@ test('the time-to-live comes from the configuration', async () => {
   assert.equal(await sessions.sweepExpired(now), 0)
 })
 
-test('a project gets one pinned main thread named after it', async () => {
+test('an executor starts without a thread and opens one only when asked', async () => {
   const { sessions, projects, transport, store, home } = await setup()
-  const card = projects.create({ slug: 'blog', title: 'Blog' })
-  const asker = store.createSession({
+  projects.create({ slug: 'blog', title: 'Blog' })
+  const parent = store.createSession({
     kind: 'assistant',
     cwd: home.dir,
     chatId: PRIMARY_ID,
     threadId: 1,
   })
-  const first = await sessions.ensureProjectThread(card, asker)
-  const second = await sessions.ensureProjectThread(card, asker)
-  assert.ok(first)
-  assert.equal(second?.id, first.id)
-  assert.deepEqual(transport.created, ['Blog'])
-  assert.deepEqual(
-    transport.createdAssistant,
-    [],
-    'a project thread is an executor one',
-  )
-  assert.equal(first.pinned, 1)
-  assert.equal(first.kind, 'executor')
-  assert.equal(store.findProjectMainSession('blog', PRIMARY_ID)?.id, first.id)
-})
+  const start = (thread?: boolean) =>
+    sessions.startExecutor({
+      project: 'blog',
+      brief: 'Fix the footer',
+      title: 'Footer',
+      origin: 'assistant',
+      parent,
+      thread,
+    })
+  const quiet = await start()
+  assert.equal(quiet.chat_id, null)
+  assert.equal(quiet.thread_id, null)
+  assert.equal(quiet.parent_id, parent.id)
+  assert.deepEqual(transport.created, [])
+  assert.equal(transport.sent.length, 0, 'no brief goes anywhere')
 
-test('a new title of a project renames its main thread but not other pinned sessions', async () => {
-  const { sessions, projects, transport, store, home } = await setup()
-  const card = projects.create({ slug: 'blog', title: 'Blog' })
-  const asker = store.createSession({
-    kind: 'assistant',
-    cwd: home.dir,
-    chatId: PRIMARY_ID,
-    threadId: 1,
-  })
-  const main = await sessions.ensureProjectThread(card, asker)
-  assert.ok(main)
-  const other = store.createSession({
-    kind: 'executor',
-    cwd: '/w/blog',
-    project: 'blog',
-    chatId: PRIMARY_ID,
-    threadId: 55,
-    title: 'blog · pinned',
-    pinned: true,
-  })
-  await sessions.projectRetitled('main', { ...card, title: 'The Blog' })
-  assert.equal(store.getSession(main.id)?.title, 'The Blog')
-  assert.equal(store.getSession(other.id)?.title, 'blog · pinned')
-  assert.deepEqual(transport.renamed, [
-    { threadId: main.thread_id, title: 'The Blog' },
-  ])
+  const shown = await start(true)
+  assert.equal(shown.chat_id, PRIMARY_ID)
+  assert.deepEqual(transport.created, ['blog · Footer'])
+  assert.match(transport.sent.at(-1)?.markdown ?? '', /Fix the footer/u)
 })
 
 test('renaming a session renames its thread and keeps the project prefix', async () => {
@@ -312,6 +291,93 @@ test('a session without a chat asks for a confirmation in a thread of its own, o
   for (const verdict of await Promise.all(asked))
     assert.equal(verdict.behavior, 'deny')
   assert.equal(sessions.activity(row).awaitingApproval, false)
+})
+
+test('an executor without a thread asks for a confirmation in the thread of the session that started it', async () => {
+  const { sessions, transport, store, home } = await setup()
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 4,
+    title: 'Talk',
+  })
+  const executor = store.createSession({
+    kind: 'executor',
+    cwd: '/w/blog',
+    project: 'blog',
+    title: 'blog · Footer',
+    parentId: parent.id,
+  })
+  const authorize = (
+    sessions as unknown as {
+      authorize: (
+        id: string,
+        tool: string,
+        input: Record<string, unknown>,
+        signal: AbortSignal,
+      ) => Promise<{ behavior: string }>
+    }
+  ).authorize.bind(sessions)
+  const abort = new AbortController()
+  const asked = authorize(
+    executor.id,
+    'Bash',
+    { command: 'git push', dangerouslyDisableSandbox: true },
+    abort.signal,
+  )
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(transport.created, [], 'nobody gets a thread')
+  assert.equal(store.getSession(executor.id)?.chat_id, null)
+  const request = transport.sent.find(sent => sent.options?.buttons)
+  assert.deepEqual(request?.target, { chatId: PRIMARY_ID, threadId: 4 })
+  assert.match(
+    request.markdown,
+    new RegExp(t('approval.from', { session: 'blog · Footer' }), 'u'),
+  )
+  abort.abort()
+  assert.equal((await asked).behavior, 'deny')
+})
+
+test('an executor of a session without a chat asks where that session asks: in its new thread', async () => {
+  const { sessions, transport, store, home } = await setup()
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: home.dir,
+    title: 'ABC-1 Weekly update',
+  })
+  const executor = store.createSession({
+    kind: 'executor',
+    cwd: '/w/blog',
+    project: 'blog',
+    title: 'blog · Update',
+    parentId: parent.id,
+  })
+  // Sessions that pass messages to each other adopt each other; the walk up ends all the same.
+  store.updateSession(parent.id, { parent_id: executor.id })
+  const authorize = (
+    sessions as unknown as {
+      authorize: (
+        id: string,
+        tool: string,
+        input: Record<string, unknown>,
+        signal: AbortSignal,
+      ) => Promise<{ behavior: string }>
+    }
+  ).authorize.bind(sessions)
+  const abort = new AbortController()
+  const asked = authorize(
+    executor.id,
+    'Bash',
+    { command: 'git push', dangerouslyDisableSandbox: true },
+    abort.signal,
+  )
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(transport.created, ['ABC-1 Weekly update'])
+  assert.equal(store.getSession(parent.id)?.chat_id, PRIMARY_ID)
+  assert.equal(store.getSession(executor.id)?.chat_id, null)
+  abort.abort()
+  assert.equal((await asked).behavior, 'deny')
 })
 
 test('without threads the gateway still works: targets simply have no thread', async () => {
@@ -993,7 +1059,11 @@ test('an executor works in the realm of the session that started it', async () =
     chatId: OTHER_REALM_ID,
     threadId: 1,
   })
-  const start = (from: { parent?: SessionRow; chatId?: number }) =>
+  const start = (from: {
+    parent?: SessionRow
+    chatId?: number
+    thread?: boolean
+  }) =>
     sessions.startExecutor({
       project: 'site',
       brief: '',
@@ -1008,10 +1078,15 @@ test('an executor works in the realm of the session that started it', async () =
     started.cwd,
     realpathSync.native(join(other.config.paths.workspace, 'site')),
   )
-  assert.equal(started.chat_id, OTHER_REALM_ID)
+  assert.equal(started.chat_id, null)
+  // A thread, when asked for, opens in the chat of the parent.
+  assert.equal((await start({ parent, thread: true })).chat_id, OTHER_REALM_ID)
   assert.equal(transport.createdIn.at(-1), OTHER_REALM_ID)
 
-  assert.equal((await start({ chatId: OTHER_REALM_ID })).realm, '2')
+  assert.equal(
+    (await start({ chatId: OTHER_REALM_ID, thread: true })).realm,
+    '2',
+  )
   // A task of the tracker has neither a parent nor a chat: the tracker is of the main realm.
   const fromTracker = await start({})
   assert.equal(fromTracker.realm, 'main')
@@ -1019,7 +1094,8 @@ test('an executor works in the realm of the session that started it', async () =
     fromTracker.cwd,
     realpathSync.native(join(main.config.paths.workspace, 'site')),
   )
-  assert.equal(fromTracker.chat_id, PRIMARY_ID)
+  assert.equal(fromTracker.chat_id, null)
+  assert.equal((await start({ thread: true })).chat_id, PRIMARY_ID)
 })
 
 test('a project card cannot lead an executor into the folders of another realm', async () => {
@@ -1196,7 +1272,6 @@ test('no project holds or lies in the home folder of the executor user', async (
       title: 'Fix',
       origin: 'owner',
       chatId: PRIMARY_ID,
-      background: true,
     })
   }
   // The home itself holds the closed caches of Claude Code and is refused for them as well.
@@ -2604,6 +2679,41 @@ test('the first message in the thread of a project waits for the clone of its re
     // oxlint-disable-next-line no-await-in-loop -- waits for the failed clone to be reported
     await new Promise(resolve => setTimeout(resolve, 10))
   assert.match(transport.sent[0]?.markdown ?? '', /only over https/)
+})
+
+test('an executor without a thread that cannot start says so in the thread of the session that started it', async () => {
+  const { sessions, store, main, transport } = await setupRealms()
+  sessions.dispatch = Sessions.prototype.dispatch.bind(sessions)
+  const dir = join(main.config.paths.workspace, 'quiet')
+  main.projects.save({
+    slug: 'quiet',
+    title: 'Quiet',
+    status: 'active',
+    dir,
+    repo: 'git@github.com:owner/repo.git',
+    body: '',
+  })
+  main.projects.ensureDir(dir)
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: main.home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 3,
+  })
+  const session = store.createSession({
+    kind: 'executor',
+    project: 'quiet',
+    cwd: realpathSync.native(dir),
+    title: 'quiet · Start',
+    parentId: parent.id,
+  })
+  sessions.dispatch(session, { origin: 'assistant', text: 'start' })
+  for (let tries = 0; transport.sent.length === 0 && tries < 100; tries += 1)
+    // oxlint-disable-next-line no-await-in-loop -- waits for the failed clone to be reported
+    await new Promise(resolve => setTimeout(resolve, 10))
+  const [sent] = transport.sent
+  assert.deepEqual(sent?.target, { chatId: PRIMARY_ID, threadId: 3 })
+  assert.match(sent.markdown, /«quiet · Start»: .*only over https/u)
 })
 
 test('a message waiting for a clone goes with its session when the session is stopped or deleted', async () => {

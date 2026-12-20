@@ -4,12 +4,14 @@
   "session.background": "Фон",
   "session.brief": "Задача",
   "session.startFailed": "⚠️ Не удалось запустить сессию: {reason}",
+  "session.startFailedNamed": "⚠️ Не удалось запустить сессию «{session}»: {reason}",
 
   "turn.stopped": "Остановлено.",
   "turn.empty": "Готово, без текста.",
   "turn.failed": "⚠️ Ход завершился с ошибкой: {reason}",
 
   "approval.title": "Нужно подтверждение",
+  "approval.from": "Спрашивает «{session}»",
   "approval.unsandboxed": "вне песочницы",
   "approval.allow": "✅ Разрешить",
   "approval.deny": "❌ Отклонить",

@@ -418,7 +418,7 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
     ),
     tool(
       'file_send',
-      'Send a file to the owner into the thread of this session. Absolute path, up to 50 MB.',
+      'Send a file to the owner into the thread of this session, or of the session that started it when this one has none. Absolute path, up to 50 MB.',
       { path: z.string(), caption: z.string().optional() },
       reply(async ({ path, caption }) => {
         // A file closed to the session is not found either: the answer must not tell them apart.
@@ -427,7 +427,8 @@ function sessionTools(deps: ToolDeps, session: SessionRow) {
         const current = deps.sessions
           .list(session.realm)
           .find(candidate => candidate.id === session.id)
-        const target = current ? deps.sessions.target(current) : undefined
+        // An executor without a thread sends to the thread of the session that started it.
+        const target = current ? deps.sessions.reachable(current) : undefined
         if (!target) {
           throw new Error(
             'A background session has no thread: put the file path into the report',
@@ -622,7 +623,7 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
 
     tool(
       'executor_start',
-      'Start an executor: plain Claude Code in the project folder. It sees nothing of this conversation, the memory or the personal tools, so the brief must be self-contained. The gateway reports here when the executor finishes a turn.',
+      'Start an executor: plain Claude Code in the project folder. It sees nothing of this conversation, the memory or the personal tools, so the brief must be self-contained. It works without a thread in Telegram: the gateway reports here when it finishes a turn, and its requests for confirmation and the files it sends come to this thread.',
       {
         project: z.string().describe('Project slug'),
         brief: z
@@ -635,11 +636,11 @@ function assistantTools(deps: ToolDeps, session: SessionRow) {
         model: z.string().optional().describe('haiku, sonnet, opus, fable'),
         effort: z.string().optional().describe('low, medium, high, xhigh, max'),
         ultracode: z.boolean().optional(),
-        background: z
+        thread: z
           .boolean()
           .optional()
           .describe(
-            'No thread in Telegram: the owner sees only what this session tells them',
+            'Give the executor a thread of its own in Telegram, where the owner follows the work and writes to it. Only when the owner asked for such a thread',
           ),
       },
       reply(async input => {

@@ -10,6 +10,8 @@ interface Pending {
   chatId: number
   messageId: number | undefined
   description: string
+  /** The line naming the session that asks, when the request is in the thread of another. */
+  from: string
   settle(allowed: boolean): void
 }
 
@@ -31,14 +33,19 @@ export class Approvals {
     this.transport = transport
   }
 
-  /** Asks the owner and resolves with the decision. Resolves `false` when the turn is aborted. */
+  /**
+   * Asks the owner and resolves with the decision. Resolves `false` when the turn is aborted.
+   * `from` names the session that asks, when the request goes to the thread of another one.
+   */
   async request(
     target: ChatTarget,
     description: string,
     signal: AbortSignal,
+    from?: string,
   ): Promise<boolean> {
     const id = randomBytes(6).toString('hex')
-    const text = `**${t('approval.title')}**\n\n${codeBlock(description)}`
+    const asker = from ? `\n${t('approval.from', { session: from })}` : ''
+    const text = `**${t('approval.title')}**${asker}\n\n${codeBlock(description)}`
     const ids = await this.transport.send(target, text, {
       buttons: [
         [
@@ -52,6 +59,7 @@ export class Approvals {
         chatId: target.chatId,
         messageId: ids[0],
         description,
+        from: asker,
         settle: resolve,
       })
       signal.addEventListener(
@@ -89,7 +97,7 @@ export class Approvals {
         .edit(
           entry.chatId,
           entry.messageId,
-          `${note}\n\n${codeBlock(entry.description)}`,
+          `${note}${entry.from}\n\n${codeBlock(entry.description)}`,
         )
         .catch((error: unknown) => {
           log.debug('approval message edit failed', { error })

@@ -112,13 +112,17 @@ export interface StartExecutorInput {
   model?: string
   effort?: string
   ultracode?: boolean
-  /** No chat thread: the owner sees only the final report. */
-  background?: boolean
+  /**
+   * A thread of its own in Telegram, where the owner follows the work and writes to it. Without
+   * one the owner sees only what the session that started it passes on.
+   */
+  thread?: boolean
   origin: TurnOrigin
   /** Assistant session that is told when a turn of this session ends. */
   parent?: SessionRow
   taskId?: string
   linearSessionId?: string
+  /** The chat of the thread, when the session gets one. */
   chatId?: number
   /** The realm of a session that has neither a parent nor a chat, such as a task of its tracker. */
   realm?: string
@@ -422,6 +426,39 @@ export class Sessions {
       : { chatId: session.chat_id, threadId: session.thread_id }
   }
 
+  /** The open session that started this one and hears how its turns end, if any. */
+  private parentOf(session: SessionRow): SessionRow | undefined {
+    if (!session.parent_id || session.parent_id === session.id) return undefined
+    return this.store.getSession(session.parent_id)
+  }
+
+  /**
+   * Where the owner reads what a session sends on its own, without opening a thread: its own
+   * thread, else the thread of the session that started it, as far up as one has a thread.
+   */
+  reachable(session: SessionRow): ChatTarget | undefined {
+    for (const current of this.lineage(session)) {
+      const own = this.target(current)
+      if (own) return own
+    }
+    return undefined
+  }
+
+  /**
+   * The session and those that started it, up to the first without a parent. Sessions that
+   * pass messages to each other each adopt the other, so the walk stops at one it has seen.
+   */
+  private lineage(session: SessionRow): SessionRow[] {
+    const chain: SessionRow[] = []
+    for (
+      let current: SessionRow | undefined = session;
+      current && !chain.some(seen => seen.id === current?.id);
+      current = this.parentOf(current)
+    )
+      chain.push(current)
+    return chain
+  }
+
   // --- Inbound ----------------------------------------------------------------------------
 
   /** A message from the owner: continue the thread's session or open a new assistant session. */
@@ -627,16 +664,24 @@ export class Sessions {
     else this.dispatch(current, input, true)
   }
 
-  /** Tells the thread of a session that its process could not start. */
+  /**
+   * Tells the thread of a session that its process could not start; a session without a thread,
+   * the thread of the session that started it.
+   */
   private startFailed(session: SessionRow, error: unknown): void {
     log.error('cannot start session process', { session: session.id, error })
-    const target = this.target(session)
-    if (target) {
-      void this.send(
-        target,
-        t('session.startFailed', { reason: reasonOf(error) }),
-      )
-    }
+    const target = this.reachable(session)
+    if (!target) return
+    const reason = reasonOf(error)
+    void this.send(
+      target,
+      this.target(session)
+        ? t('session.startFailed', { reason })
+        : t('session.startFailedNamed', {
+            session: session.title || t('session.untitled'),
+            reason,
+          }),
+    )
   }
 
   private busyExecutors(): number {
@@ -1072,9 +1117,19 @@ export class Sessions {
     if (verdict === 'allow') return { behavior: 'allow', updatedInput: input }
     this.asking.set(sessionId, (this.asking.get(sessionId) ?? 0) + 1)
     const allowed = await this.askingTarget(session)
-      .then(target =>
-        this.approvals.request(target, describeCall(toolName, input), signal),
-      )
+      .then(target => {
+        // In the thread of another session the request names the session that asks.
+        const current = this.store.getSession(sessionId)
+        const own = current ? this.target(current) : undefined
+        const elsewhere =
+          own?.chatId !== target.chatId || own.threadId !== target.threadId
+        return this.approvals.request(
+          target,
+          describeCall(toolName, input),
+          signal,
+          elsewhere ? session.title : undefined,
+        )
+      })
       .finally(() => {
         const left = (this.asking.get(sessionId) ?? 1) - 1
         if (left > 0) this.asking.set(sessionId, left)
@@ -1091,19 +1146,24 @@ export class Sessions {
 
   /**
    * Where a call of the session asks the owner: the thread of the session. A session without a
-   * chat (a task of the tracker, events of the server) gets a thread of its own first, as it
-   * does when its turn ends with a question: a button among the silent lines of the background
-   * thread goes unseen, and the turn waits for nobody. Calls that ask at once share the thread.
+   * chat that another session started, an executor of the assistant, asks where that one asks:
+   * the owner talks to the assistant there, and the executor gets no thread. Any other session
+   * without a chat (a task of the tracker, events of the server) gets a thread of its own first,
+   * as it does when its turn ends with a question: a button among the silent lines of the
+   * background thread goes unseen, and the turn waits for nobody. Calls that ask at once share
+   * the thread.
    */
   private askingTarget(session: SessionRow): Promise<ChatTarget> {
-    const own = this.target(session)
-    if (own) return Promise.resolve(own)
-    const known = this.opening.get(session.id)
+    const reached = this.reachable(session)
+    if (reached) return Promise.resolve(reached)
+    // No session up the line has a thread: the one at the top, which started the others, gets it.
+    const top = this.lineage(session).at(-1) ?? session
+    const known = this.opening.get(top.id)
     if (known) return known
-    const opened = this.attachThread(session, session.title).finally(() => {
-      this.opening.delete(session.id)
+    const opened = this.attachThread(top, top.title).finally(() => {
+      this.opening.delete(top.id)
     })
-    this.opening.set(session.id, opened)
+    this.opening.set(top.id, opened)
     return opened
   }
 
@@ -1275,9 +1335,9 @@ export class Sessions {
   }
 
   /**
-   * Starts an executor session in a project folder, in a new thread unless `background` is set.
-   * The session belongs to the realm of its parent or of its chat; with neither, to the realm
-   * it is started for, the main realm when none is named.
+   * Starts an executor session in a project folder, without a thread unless `thread` is set: it
+   * reports to the session that started it. The session belongs to the realm of its parent or of
+   * its chat; with neither, to the realm it is started for, the main realm when none is named.
    */
   async startExecutor(input: StartExecutorInput): Promise<SessionRow> {
     const realm = input.parent
@@ -1289,22 +1349,24 @@ export class Sessions {
     const cwd = this.projectDir(realm, card)
     realm.projects.ensureDir(cwd)
     if (card.repo) await this.cloneOnce(realm.config, card.repo, cwd)
-    const chatId =
-      input.chatId ??
-      input.parent?.chat_id ??
-      realm.config.telegram.primaryUserId
+    const chatId = input.thread
+      ? (input.chatId ??
+        input.parent?.chat_id ??
+        realm.config.telegram.primaryUserId)
+      : null
     const title = clip(input.title, TITLE_LIMIT) || t('session.untitled')
     const threadTitle = `${card.slug} · ${title}`
-    const threadId = input.background
-      ? undefined
-      : await this.transport.createThread(chatId, threadTitle)
+    const threadId =
+      chatId === null
+        ? undefined
+        : await this.transport.createThread(chatId, threadTitle)
     const session = this.store.createSession({
       kind: 'executor',
       realm: realm.key,
       project: card.slug,
       cwd,
       title: threadTitle,
-      chatId: input.background ? null : chatId,
+      chatId,
       threadId: threadId ?? null,
       model: input.model ?? card.model ?? null,
       effort: input.effort ?? card.effort ?? null,
