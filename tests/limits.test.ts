@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  backgroundSlots,
   canRunBackground,
   currentReading,
   Limits,
@@ -36,6 +37,36 @@ test('background work runs while the 5-hour window is below the pause threshold'
     canRunBackground({ fiveHour: window(85, 2) }, policy, NOW),
     false,
   )
+})
+
+const background = {
+  maxParallel: 2,
+  busyTurns: 2,
+  maxTotalTurns: 4,
+  singlePercent: 60,
+}
+
+const slots = (bg: number, other: number, snapshot: LimitsSnapshot = {}) =>
+  backgroundSlots({ background: bg, other }, snapshot, policy, background, NOW)
+
+test('two background turns work at once, one when the server is busy, none at the ceiling', () => {
+  assert.equal(slots(0, 0), 2)
+  assert.equal(slots(1, 1), 1)
+  assert.equal(slots(2, 0), 0)
+  // Two other turns at work: one background turn at a time.
+  assert.equal(slots(0, 2), 1)
+  assert.equal(slots(1, 2), 0)
+  assert.equal(slots(0, 3), 1)
+  // The ceiling of turns at work stops background work altogether.
+  assert.equal(slots(0, 4), 0)
+  assert.equal(slots(0, 6), 0)
+  // A high 5-hour window keeps one; above the pause threshold, none.
+  assert.equal(slots(0, 0, { fiveHour: window(59, 2) }), 2)
+  assert.equal(slots(0, 0, { fiveHour: window(60, 2) }), 1)
+  assert.equal(slots(1, 0, { fiveHour: window(70, 2) }), 0)
+  assert.equal(slots(0, 0, { fiveHour: window(85, 2) }), 0)
+  // A reading from before the reset of the window no longer counts.
+  assert.equal(slots(0, 0, { fiveHour: window(70, -1) }), 2)
 })
 
 test('unknown usage does not block background work', () => {

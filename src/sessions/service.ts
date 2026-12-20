@@ -41,7 +41,7 @@ import {
   whyUnfollowed,
   within,
 } from '../files.ts'
-import type { Limits } from '../limits.ts'
+import type { Limits, Workload } from '../limits.ts'
 import { taskSummary } from '../linear/meta.ts'
 import { logger } from '../log.ts'
 import { programPlaceOf, programPlaces } from '../programs.ts'
@@ -1613,6 +1613,28 @@ export class Sessions {
             (isRunning(child) || queuedIds.has(child.id)),
         ),
     }
+  }
+
+  /**
+   * The turns at work in every realm, for the share of background work (see `backgroundSlots`).
+   * A turn is at work while its process has inputs to answer and no tool call of it waits for
+   * the owner's button. A session whose turn has ended, whatever its status says it waits for,
+   * an input queued for a free executor and one waiting for the clone of its repository have no
+   * turn at work. A turn of a tracker task whose run is not reported yet is background work.
+   */
+  workload(): Workload {
+    const load: Workload = { background: 0, other: 0 }
+    for (const [id, live] of this.live) {
+      if (!live.busy || this.asking.has(id)) continue
+      const session = this.store.getSession(id)
+      if (!session) continue
+      const task = session.task_id
+        ? this.store.getTask(session.realm, session.task_id)
+        : undefined
+      if (task?.running) load.background += 1
+      else load.other += 1
+    }
+    return load
   }
 
   /** Finds a session of a realm by its id or by the short id shown to the model. */

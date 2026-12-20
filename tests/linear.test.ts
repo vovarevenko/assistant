@@ -327,7 +327,7 @@ test("a webhook reaches the tracker of the realm its path names, signed with tha
 /** A runner of a realm whose next tick is set by the test. */
 class FakeRunner implements RealmRunner {
   readonly realm: string
-  result: TickResult = { busy: false }
+  result: TickResult = { due: [] }
   readonly started: string[]
 
   constructor(realm: string, started: string[]) {
@@ -368,13 +368,15 @@ test('idle tasks of the realms take turns on the spare capacity, one at a time',
   const main = new FakeRunner('main', started)
   const second = new FakeRunner('2', started)
   const third = new FakeRunner('3', started)
-  main.result = { busy: false, idle: idleTask('A-1') }
-  second.result = { busy: false, idle: idleTask('B-1') }
-  third.result = { busy: false }
+  main.result = { due: [], idle: idleTask('A-1') }
+  second.result = { due: [], idle: idleTask('B-1') }
+  third.result = { due: [] }
+  let load = { background: 0, other: 0 }
   const work = new BackgroundWork({
     runners: () => [main, second, third],
     limits,
     config: testConfig(),
+    workload: () => load,
   })
 
   await work.tick(now)
@@ -383,20 +385,26 @@ test('idle tasks of the realms take turns on the spare capacity, one at a time',
   assert.deepEqual(started, ['main:A-1', '2:B-1', 'main:A-1'])
 
   // A realm that got idle work later is first in line: it has had none yet.
-  third.result = { busy: false, idle: idleTask('C-1') }
+  third.result = { due: [], idle: idleTask('C-1') }
   await work.tick(now + 3)
   assert.deepEqual(started.at(-1), '3:C-1')
 
-  // While any realm runs a background task, the capacity is not spare for anyone.
+  // While a background turn works in any realm, the capacity is not spare for anyone.
   started.length = 0
-  second.result = { busy: true }
+  load = { background: 1, other: 0 }
   await work.tick(now + 4)
   assert.deepEqual(started, [])
 
-  // Above the ceiling of the week no realm drains idle tasks.
-  second.result = { busy: false, idle: idleTask('B-1') }
-  week(99)
+  // Nor while a due task waits for the limits in any realm.
+  load = { background: 0, other: 0 }
+  second.result = { due: [], held: true }
   await work.tick(now + 5)
+  assert.deepEqual(started, [])
+
+  // Above the ceiling of the week no realm drains idle tasks.
+  second.result = { due: [], idle: idleTask('B-1') }
+  week(99)
+  await work.tick(now + 6)
   assert.deepEqual(started, [])
 })
 
@@ -405,12 +413,13 @@ test('an idle task starts once the usage probe reports a week used below pace', 
   const limits = new Limits(new Store(':memory:'))
   const started: string[] = []
   const main = new FakeRunner('main', started)
-  main.result = { busy: false, idle: idleTask('A-1') }
+  main.result = { due: [], idle: idleTask('A-1') }
   let probes = 0
   const work = new BackgroundWork({
     runners: () => [main],
     limits,
     config: testConfig(),
+    workload: () => ({ background: 0, other: 0 }),
     // Claude Code reports the week only among the windows of a rate-limit event.
     probe: () => {
       probes += 1

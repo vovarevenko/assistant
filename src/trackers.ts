@@ -1,6 +1,12 @@
 import { probe } from './agent/probe.ts'
 import type { Config } from './config.ts'
-import { type Limits, needsUsageProbe, shouldDrainIdle } from './limits.ts'
+import {
+  backgroundSlots,
+  type Limits,
+  needsUsageProbe,
+  shouldDrainIdle,
+  type Workload,
+} from './limits.ts'
 import { LinearApi } from './linear/api.ts'
 import { forgetRemovedRealms, LinearAuth } from './linear/auth.ts'
 import { logger } from './log.ts'
@@ -36,9 +42,12 @@ export interface RealmRunner {
 }
 
 /**
- * The background work of every realm on the one subscription of the instance. Each realm
- * starts its due tasks itself, one at a time. Idle tasks spend what would otherwise expire, so
- * they run only while no realm has a background task under way, one at a time for the whole
+ * The background work of every realm on the one subscription and the one server of the
+ * instance. Due tasks of all realms share the background slots (see `backgroundSlots`): only a
+ * turn at work holds one, so a task whose turn has ended or waits for the owner lets the next
+ * one start. The realms take turns at the free slots, the first due task of each realm first,
+ * in the order the realms are listed. Idle tasks spend what would otherwise expire, so they run
+ * only while no due task waits and no background turn works, one at a time for the whole
  * instance, and the turn goes round: the next one belongs to the realm whose idle task started
  * longest ago, or never, and to the realm listed first on a tie.
  */
@@ -47,24 +56,28 @@ export class BackgroundWork {
   private readonly limits: Limits
   private readonly config: Config
   private readonly probe: () => Promise<unknown>
+  private readonly workload: () => Workload
   /** When an idle task of each realm last started; kept in memory, a restart starts anew. */
   private readonly idleStarted = new Map<string, number>()
   private probedAt = 0
   private ticking = false
 
   /**
-   * `config` gives the limits policy of the instance and signs the usage probe in; `probe`
-   * replaces the request to Claude Code that refreshes the usage readings.
+   * `config` gives the limits and background policy of the instance and signs the usage probe
+   * in; `workload` counts the turns at work in every realm; `probe` replaces the request to
+   * Claude Code that refreshes the usage readings.
    */
   constructor(deps: {
     runners: () => readonly RealmRunner[]
     limits: Limits
     config: Config
+    workload: () => Workload
     probe?: () => Promise<unknown>
   }) {
     this.runners = deps.runners
     this.limits = deps.limits
     this.config = deps.config
+    this.workload = deps.workload
     this.probe = deps.probe ?? (() => probe(deps.config, deps.limits))
   }
 
@@ -78,7 +91,25 @@ export class BackgroundWork {
           result: await runner.tick(now),
         })),
       )
-      if (results.some(({ result }) => result.busy)) return
+      const load = this.workload()
+      const free = backgroundSlots(
+        load,
+        this.limits.current(),
+        this.config.limits,
+        this.config.background,
+        now,
+      )
+      const due = takeTurns(
+        results.map(({ runner, result }) =>
+          result.due.map(task => ({ runner, task })),
+        ),
+      )
+      for (const { runner, task } of due.slice(0, free)) {
+        // oxlint-disable-next-line no-await-in-loop -- tasks start one by one, in the order of their turn
+        await runner.start(task)
+      }
+      if (due.length > 0 || results.some(({ result }) => result.held)) return
+      if (load.background > 0 || free === 0) return
       const waiting = results.flatMap(({ runner, result }) =>
         result.idle ? [{ runner, task: result.idle }] : [],
       )
@@ -111,13 +142,24 @@ export class BackgroundWork {
   }
 }
 
+/** The items of several lists in turns: the first of each list, then the second of each, and so on. */
+function takeTurns<T>(lists: readonly (readonly T[])[]): T[] {
+  const longest = Math.max(0, ...lists.map(list => list.length))
+  return Array.from({ length: longest }, (_, index) =>
+    lists.flatMap(list => list.slice(index, index + 1)),
+  ).flat()
+}
+
 /** The trackers of the realms whose files configure Linear, the main realm first. */
 export class Trackers {
   readonly all: readonly Tracker[]
   private readonly work: BackgroundWork
   private readonly byRealm = new Map<string, Tracker>()
 
-  constructor(trackers: Tracker[], deps: { limits: Limits; config: Config }) {
+  constructor(
+    trackers: Tracker[],
+    deps: { limits: Limits; config: Config; workload: () => Workload },
+  ) {
     this.all = trackers
     for (const tracker of trackers) this.byRealm.set(tracker.realm, tracker)
     this.work = new BackgroundWork({
@@ -160,7 +202,11 @@ export class Trackers {
       })
       return [{ realm: realm.key, config, auth, api, tasks, runner }]
     })
-    return new Trackers(trackers, { limits, config: realms.main.config })
+    return new Trackers(trackers, {
+      limits,
+      config: realms.main.config,
+      workload: () => sessions.workload(),
+    })
   }
 
   /** The tracker of a realm, installed or not. */

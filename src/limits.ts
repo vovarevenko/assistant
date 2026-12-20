@@ -51,6 +51,45 @@ export function canRunBackground(
   return !(sevenDay && sevenDay.utilization >= 100)
 }
 
+export type BackgroundPolicy = Config['background']
+
+/**
+ * The turns at work right now. A turn that waits for the owner's confirmation, a session whose
+ * turn has ended (with a question, a wait or a result) and an input queued for a free executor
+ * are not at work: they spend neither the subscription nor the processor.
+ */
+export interface Workload {
+  /** Runs of tracker tasks the scheduler started and that have not reported yet. */
+  background: number
+  /** Every other turn: the owner's conversations, executors, events of the server. */
+  other: number
+}
+
+/**
+ * How many more tracker tasks may start now, for all realms together. Normally up to
+ * `maxParallel` background turns work at once; one, when other turns keep the server busy or
+ * the 5-hour window runs high; none while the limits pause background work or the total of
+ * turns at work reaches the ceiling a small server bears.
+ */
+export function backgroundSlots(
+  load: Workload,
+  snapshot: LimitsSnapshot,
+  limits: LimitsPolicy,
+  policy: BackgroundPolicy,
+  now: number,
+): number {
+  if (!canRunBackground(snapshot, limits, now)) return 0
+  const fiveHour = fresh(snapshot.fiveHour, now)
+  const single =
+    load.other >= policy.busyTurns ||
+    (fiveHour !== undefined && fiveHour.utilization >= policy.singlePercent)
+  const allowed = Math.min(
+    single ? 1 : policy.maxParallel,
+    policy.maxTotalTurns - load.other,
+  )
+  return Math.max(0, allowed - load.background)
+}
+
 /**
  * Idle tasks exist to spend what would otherwise expire. They run when the week is being
  * used slower than an even pace, and more freely in the last hours before the weekly reset,

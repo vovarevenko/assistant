@@ -62,7 +62,11 @@ const EnvSchema = z.object({
   SESSION_KEEPALIVE_SECONDS: z.coerce.number().int().min(0).default(120),
   SESSION_DRAIN_SECONDS: z.coerce.number().int().min(0).default(600),
 
+  BACKGROUND_MAX_PARALLEL: positiveInt(2),
+  BACKGROUND_BUSY_TURNS: positiveInt(2),
+  BACKGROUND_MAX_TOTAL_TURNS: positiveInt(4),
   LIMIT_BACKGROUND_PAUSE_PERCENT: percent(85),
+  LIMIT_BACKGROUND_SINGLE_PERCENT: percent(60),
   LIMIT_IDLE_CEILING_PERCENT: percent(95),
   LIMIT_IDLE_PACE_MARGIN_PERCENT: z.coerce.number().min(0).max(100).default(10),
   LIMIT_IDLE_FINAL_HOURS: z.coerce.number().min(0).max(168).default(24),
@@ -200,6 +204,17 @@ export interface Config {
     keepAliveSeconds: number
     /** How long a stopping gateway waits for the running turns to end before it cuts them. */
     drainSeconds: number
+  }
+  /** How many tracker tasks of all realms work at once, see `backgroundSlots`. */
+  background: {
+    /** Background turns at work at once when nothing else holds them back. */
+    maxParallel: number
+    /** With this many other turns at work, one background turn at a time. */
+    busyTurns: number
+    /** No background task starts while this many turns of every kind are at work. */
+    maxTotalTurns: number
+    /** With the 5-hour window used this much, one background turn at a time. */
+    singlePercent: number
   }
   limits: {
     backgroundPausePercent: number
@@ -439,6 +454,12 @@ export function parseConfig(
       ttlDays: e.SESSION_TTL_DAYS,
       keepAliveSeconds: e.SESSION_KEEPALIVE_SECONDS,
       drainSeconds: e.SESSION_DRAIN_SECONDS,
+    },
+    background: {
+      maxParallel: e.BACKGROUND_MAX_PARALLEL,
+      busyTurns: e.BACKGROUND_BUSY_TURNS,
+      maxTotalTurns: e.BACKGROUND_MAX_TOTAL_TURNS,
+      singlePercent: e.LIMIT_BACKGROUND_SINGLE_PERCENT,
     },
     limits: {
       backgroundPausePercent: e.LIMIT_BACKGROUND_PAUSE_PERCENT,

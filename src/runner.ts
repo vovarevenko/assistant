@@ -12,11 +12,6 @@ import { t } from './texts.ts'
 
 const log = logger('runner')
 
-/**
- * One background task of a realm at a time: gentle on the subscription limits and on a small
- * server. Idle tasks of all realms share one more rule, see `BackgroundWork`.
- */
-const MAX_BACKGROUND_RUNS = 1
 const OPEN_STATES = new Set(['triage', 'backlog', 'unstarted'])
 /** Heads what the owner wrote in Linear, to tell it apart from the task description. */
 const OWNER_MESSAGE = 'Message from the owner in the task tracker:'
@@ -45,8 +40,16 @@ export interface RunnerDeps {
 
 /** What a tick of one realm leaves for the instance to decide. */
 export interface TickResult {
-  /** A background task of the realm runs or has just started, or due tasks wait for the limits. */
-  busy: boolean
+  /**
+   * Tasks of the realm that are due and not running, in the order they should start. The
+   * instance starts them as background slots free up, see `BackgroundWork`.
+   */
+  due: TaskRow[]
+  /**
+   * Due work of the realm is held back: the limits pause it, or the last tick of the realm is
+   * still under way. Idle tasks wait meanwhile.
+   */
+  held?: boolean
   /** The idle task the realm would run next on spare capacity. */
   idle?: TaskRow
 }
@@ -74,12 +77,11 @@ export class TaskRunner {
   }
 
   /**
-   * Called on a timer: refreshes the task cache and starts whatever is due. An idle task is
-   * not started here: it is returned, and the instance decides which realm's idle task gets
-   * the spare capacity.
+   * Called on a timer: refreshes the task cache and tells what is due. Nothing is started here:
+   * the instance shares the background slots among realms and starts the tasks it picks.
    */
   async tick(now: number = Date.now()): Promise<TickResult> {
-    if (this.ticking) return { busy: true }
+    if (this.ticking) return { due: [], held: true }
     this.ticking = true
     try {
       const { config, tasks, limits } = this.deps
@@ -90,32 +92,23 @@ export class TaskRunner {
 
       const due: TaskRow[] = []
       const idle: TaskRow[] = []
-      let running = 0
       for (const task of tasks.list()) {
-        if (task.running) {
-          running += 1
-          continue
-        }
+        if (task.running) continue
         const decision = this.decision(task, now)
         if (decision === 'run') due.push(task)
         else if (decision === 'idle') idle.push(task)
       }
-      if (running >= MAX_BACKGROUND_RUNS) return { busy: true }
-
-      const [nextDue] = due
-      if (nextDue) {
+      if (due.length > 0) {
         if (!canRunBackground(limits.current(), config.limits, now)) {
           await this.noticeLimit(due.length)
-          return { busy: true }
+          return { due: [], held: true }
         }
         this.limitNoticeSent = false
-        await this.start(nextDue)
-        return { busy: true }
       }
-      return { busy: false, idle: idle[0] }
+      return { due, idle: idle[0] }
     } catch (error) {
       log.error('task tick failed', { realm: this.realm, error })
-      return { busy: false }
+      return { due: [] }
     } finally {
       this.ticking = false
     }
