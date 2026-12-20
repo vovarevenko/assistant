@@ -422,6 +422,33 @@ test('a turn that answered the assistant names a missing status', async () => {
   assert.match(inputs[0]?.text ?? '', /Turn status: none declared/u)
 })
 
+test('background work a stop ends is told to its session after the start, once', async () => {
+  const { store, inputs, executor, make } = await setup()
+  const before = make()
+  before.internals.live.set(executor.id, {
+    busy: false,
+    isClosed: true,
+    backgroundWork: ['hop-movies-social-round', 'Home mockups'],
+    release: () => [],
+  })
+  before.sessions.shutdown()
+
+  const after = make()
+  const { work } = after.sessions.takeRestartWork()
+  assert.equal(work.length, 1)
+  const [entry] = work
+  assert.equal(entry?.sessionId, executor.id)
+  assert.equal(entry.input.origin, 'assistant', 'its report goes to the parent')
+  assert.ok(entry.input.text.startsWith(GATEWAY_EVENT))
+  assert.match(
+    entry.input.text,
+    /ended .*background work .*hop-movies-social-round; Home mockups/u,
+  )
+  assert.deepEqual(after.sessions.takeRestartWork().work, [], 'told once')
+  assert.deepEqual(inputs, [])
+  assert.equal(store.getSession(executor.id)?.resume, '')
+})
+
 test('the summary lists a session whose background work runs after its turn', () => {
   const store = new Store(':memory:')
   const session = store.createSession({

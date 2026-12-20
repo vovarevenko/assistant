@@ -265,6 +265,19 @@ const CONTINUE_CUT_TURN =
 const OWNER_WROTE_MEANWHILE =
   'While the gateway was restarting, the owner wrote to you in this conversation. Their words below are newer than anything above: answer them as well, and do not ask the owner again what they already answer.'
 
+/** Sessions whose background work a stop ended, kept until the next start tells them. */
+const CUT_WORK_KEY = 'background:cut'
+
+interface CutWork {
+  sessionId: string
+  /** What the work was: the descriptions Claude Code gave it. */
+  work: string[]
+}
+
+/** Tells a session that the restart ended its background work. */
+const backgroundCut = (work: readonly string[]) =>
+  `A restart of the gateway ended the Claude Code process of this session, and with it the background work that was still running: ${work.join('; ')}. No notification of its end will come. Check what it got done (files, git, its transcripts), then start again what is still needed or finish the work yourself, and end the turn with its status.`
+
 /** Tells the session that asked for a deploy how it ended. */
 const deployOutcome = (outcome: string) =>
   `A deploy started in this conversation restarted the gateway, which may have cut your turn short. Outcome: ${outcome}\nTell the owner the result in a sentence or two.`
@@ -2125,6 +2138,26 @@ export class Sessions {
         },
       })
     }
+    // Background work the stop ended dies unheard of: its session is told, once.
+    const cut = this.store.kvGet<CutWork[]>(CUT_WORK_KEY) ?? []
+    this.store.kvDelete(CUT_WORK_KEY)
+    for (const { sessionId, work: tasks } of cut) {
+      const session = this.store.getSession(sessionId)
+      if (!session?.claude_session_id) continue
+      const notice = backgroundCut(tasks)
+      const due = work.find(entry => entry.sessionId === sessionId)
+      if (due)
+        due.input = { ...due.input, text: `${due.input.text}\n${notice}` }
+      else
+        work.push({
+          sessionId,
+          input: {
+            text: `${GATEWAY_EVENT}\n${notice}`,
+            origin: continuationOrigin(session),
+            continued: true,
+          },
+        })
+    }
     const deferred = this.store.kvGet<PendingInput[]>(DEFERRED_KEY) ?? []
     this.store.kvDelete(DEFERRED_KEY)
     // The owner's words kept for a session the gateway also writes to join that input: sent on
@@ -2421,6 +2454,19 @@ export class Sessions {
    */
   shutdown(): void {
     this.stopping = true
+    // Background work dies with its process, and Claude Code tells of it only when the session
+    // is next given an input: the next start gives it one (see `takeRestartWork`).
+    const cut: CutWork[] = []
+    for (const [sessionId, live] of this.live) {
+      const work = live.backgroundWork
+      if (work.length > 0) cut.push({ sessionId, work })
+    }
+    if (cut.length > 0) {
+      this.store.kvSet(CUT_WORK_KEY, cut)
+      log.info('background work ended by the stop', {
+        sessions: cut.map(entry => entry.sessionId),
+      })
+    }
     for (const [sessionId, live] of this.live) {
       const session = this.store.getSession(sessionId)
       const left = live.release()
