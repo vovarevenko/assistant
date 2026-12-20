@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto'
+
 import {
   type Options,
   type Query,
   query,
   type SDKMessage,
+  type SDKResultMessage,
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk'
 
@@ -39,7 +42,10 @@ export interface TurnOutcome {
    */
   claudeUuid: string | null
   durationMs: number
-  /** The inputs this turn answered: usually one, more when messages arrived mid-turn. */
+  /**
+   * The inputs this turn answered: usually one, more when messages arrived mid-turn. None for a
+   * turn the process ran by itself, as when its background work ended (see `LiveSession`).
+   */
   inputs: TurnInput[]
   /** The process died before Claude Code reported a session: typically a transcript that no longer exists. */
   neverStarted: boolean
@@ -69,6 +75,19 @@ export interface LiveSessionOptions {
   onClosed(): void
   /** Starts the process; the SDK's own `query` unless a test gives another. */
   query?: typeof query
+}
+
+/** An input handed to the process, with the uuid the results that answer it name. */
+interface SentInput {
+  input: TurnInput
+  uuid: string
+}
+
+/** The inputs a result names: Claude Code echoes the uuid of each input its turn took in. */
+function namedInputs(result: SDKResultMessage): Set<string> {
+  const named = new Set(result.user_message_uuids)
+  if (result.user_message_uuid) named.add(result.user_message_uuid)
+  return named
 }
 
 /** How long a process has kept silent while it has inputs to answer (see `LiveSession.silence`). */
@@ -200,11 +219,23 @@ export class TurnAnswer {
  * One running Claude Code process bound to a session. Inputs are streamed in, so a message
  * that arrives mid-turn joins the running turn, and the process stays warm for a while
  * after a turn to answer a follow-up without a cold start.
+ *
+ * The process also runs turns of its own: when its background work (a workflow, an agent, a
+ * shell command it started in the background) ends, or another Claude Code session writes to it.
+ * Each input carries a uuid that the result of the turn answering it names, so a result that
+ * names none of the inputs is such a turn of its own, not the answer to them. While background
+ * work runs, the process is kept even without a turn: ending its input would leave that work
+ * without anyone to hear of it, and the next input would start a second process on the same
+ * conversation.
  */
 export class LiveSession {
   private readonly opts: LiveSessionOptions
   private readonly queue: TurnInput[] = []
-  private readonly inflight: TurnInput[] = []
+  private readonly inflight: SentInput[] = []
+  /** Background work of the process that is running now, by task id: its description. */
+  private background = new Map<string, string>()
+  /** When the turn the process runs by itself began, as far as the gateway can tell. */
+  private ownTurnSince = Date.now()
   private wake: (() => void) | null = null
   private idleTimer: NodeJS.Timeout | null = null
   private stream: Query | null = null
@@ -238,6 +269,14 @@ export class LiveSession {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  /**
+   * What background work of the process is running now: a description each. It goes on after
+   * the input ends, until the process exits.
+   */
+  get backgroundWork(): string[] {
+    return [...this.background.values()]
   }
 
   start(): void {
@@ -313,8 +352,9 @@ export class LiveSession {
         notice = this.opts.historyNotice()
         this.historyNotice = notice !== undefined
       }
-      this.inflight.push(next)
-      yield {
+      const uuid = randomUUID()
+      this.inflight.push({ input: next, uuid })
+      const message: SDKUserMessage & { uuid: string } = {
         type: 'user',
         message: {
           role: 'user',
@@ -322,7 +362,9 @@ export class LiveSession {
             notice === undefined ? next.text : `${notice}\n\n${next.text}`,
         },
         parent_tool_use_id: null,
+        uuid,
       }
+      yield message
       // oxlint-disable-next-line no-await-in-loop -- inputs are handed over one by one, as they arrive
       next = await this.take()
     }
@@ -346,14 +388,19 @@ export class LiveSession {
     })
   }
 
-  private beginTurn(): void {
-    this.interrupted = false
-    this.turnStartedAt = Date.now()
+  /** Forgets what the process has said: the next text starts the answer of another turn. */
+  private resetAnswer(): void {
     this.blockText = ''
     this.draftPrev = ''
     this.draftSplit = false
     this.answer = new TurnAnswer()
     this.lastUuid = null
+  }
+
+  private beginTurn(): void {
+    this.interrupted = false
+    this.turnStartedAt = Date.now()
+    this.resetAnswer()
     const target = this.opts.target()
     if (!target) return
     this.draft = new DraftStream(body =>
@@ -405,6 +452,7 @@ export class LiveSession {
       if (this.busy) await this.failPending(this.abandoned ?? failure)
     } finally {
       this.closed = true
+      this.background.clear()
       this.draft?.stop()
       this.stopTyping()
       if (this.idleTimer) clearTimeout(this.idleTimer)
@@ -422,7 +470,8 @@ export class LiveSession {
       this.lastUuid = null
       this.historyNotice = false
     }
-    this.inflight.push(...this.queue.splice(0))
+    for (const input of this.queue.splice(0))
+      this.inflight.push({ input, uuid: '' })
     await this.endTurn(false, reason)
   }
 
@@ -436,6 +485,14 @@ export class LiveSession {
           if (message.session_id !== this.claudeSessionId) this.lastUuid = null
           this.claudeSessionId = message.session_id
           this.opts.onClaudeSession(message.session_id, message.cwd)
+        } else if (message.subtype === 'background_tasks_changed') {
+          // Each message holds the whole set; an ambient task, such as a watcher, is no work.
+          this.background = new Map(
+            message.tasks
+              .filter(task => task.ambient !== true)
+              .map(task => [task.task_id, task.description]),
+          )
+          this.armIdle()
         }
         break
       case 'stream_event':
@@ -454,22 +511,18 @@ export class LiveSession {
         this.opts.limits.recordEvent(message.rate_limit_info)
         break
       case 'result': {
-        if (message.subtype === 'success') {
+        const answered = this.answeredBy(message)
+        if (answered === 0) await this.endOwnTurn(message)
+        else if (message.subtype === 'success') {
           // `result` holds only the text after the last tool call, a closing one included.
           const text = message.is_error
             ? message.result || this.answer.value
             : this.answer.value || message.result
-          await this.endTurn(!message.is_error, text)
+          await this.endTurn(!message.is_error, text, answered)
         } else if (this.interrupted) {
           // A stopped turn ends as an error of the process; what matters is the text written so far.
-          await this.endTurn(false, this.answer.value)
-        } else {
-          const errors = message.errors.join('; ')
-          await this.endTurn(
-            false,
-            `turn not completed (${message.subtype})${errors ? `: ${errors}` : ''}`,
-          )
-        }
+          await this.endTurn(false, this.answer.value, answered)
+        } else await this.endTurn(false, failureOf(message), answered)
         if (this.stream) void recordUsage(this.stream, this.opts.limits)
         break
       }
@@ -501,11 +554,32 @@ export class LiveSession {
     }
   }
 
-  private async endTurn(ok: boolean, text: string): Promise<void> {
+  /**
+   * How many inputs in flight a result answers: those up to the last one it names. Claude Code
+   * takes inputs in the order they were given, so the ones before it were taken in by then too.
+   */
+  private answeredBy(result: SDKResultMessage): number {
+    const named = namedInputs(result)
+    let answered = 0
+    this.inflight.forEach((sent, index) => {
+      if (named.has(sent.uuid)) answered = index + 1
+    })
+    return answered
+  }
+
+  /**
+   * Ends a turn the gateway gave inputs for: the first `count` inputs in flight, all by default.
+   * Inputs left in flight have not been taken in yet: they make the next turn.
+   */
+  private async endTurn(
+    ok: boolean,
+    text: string,
+    count = this.inflight.length,
+  ): Promise<void> {
     this.draft?.stop()
     this.draft = null
     this.stopTyping()
-    const inputs = this.inflight.splice(0)
+    const inputs = this.inflight.splice(0, count).map(sent => sent.input)
     const failed = !ok && !this.interrupted
     const outcome: TurnOutcome = {
       ok: ok && !this.interrupted,
@@ -517,6 +591,59 @@ export class LiveSession {
       neverStarted: !this.started,
       historyNotice: this.historyNotice,
     }
+    this.ownTurnSince = Date.now()
+    this.resetAnswer()
+    if (this.inflight.length > 0) {
+      this.beginTurn()
+      this.historyNotice = false
+    }
+    await this.report(outcome)
+    this.armIdle()
+  }
+
+  /**
+   * Ends a turn the process ran by itself: its result names none of the inputs in flight. Those
+   * stay in flight for the turn that answers them. A result with no answer, such as the empty one
+   * a resumed process can give before its first turn, is no turn at all and is dropped.
+   */
+  private async endOwnTurn(result: SDKResultMessage): Promise<void> {
+    const ok = result.subtype === 'success' && !result.is_error
+    const text =
+      result.subtype === 'success'
+        ? result.is_error
+          ? result.result || this.answer.value
+          : this.answer.value || result.result
+        : failureOf(result)
+    const outcome: TurnOutcome = {
+      ok,
+      interrupted: false,
+      text: text || (ok ? '' : 'turn failed without a message'),
+      claudeUuid: this.lastUuid,
+      durationMs: Date.now() - this.ownTurnSince,
+      inputs: [],
+      neverStarted: false,
+      historyNotice: false,
+    }
+    const answered = text.trim() !== '' || this.lastUuid !== null
+    // What the process said in its own turn is no part of the answer to the inputs in flight.
+    this.resetAnswer()
+    this.ownTurnSince = Date.now()
+    if (!ok || answered) {
+      log.info('the process ran a turn by itself', {
+        session: this.opts.sessionId,
+        ok,
+        waiting: this.inflight.length,
+      })
+      await this.report(outcome)
+    } else
+      log.info('an empty result that answers no input dropped', {
+        session: this.opts.sessionId,
+        waiting: this.inflight.length,
+      })
+    this.armIdle()
+  }
+
+  private async report(outcome: TurnOutcome): Promise<void> {
     try {
       await this.opts.onTurnEnd(outcome)
     } catch (error) {
@@ -525,10 +652,25 @@ export class LiveSession {
         error,
       })
     }
-    if (!this.closed && this.queue.length === 0) {
-      this.idleTimer = setTimeout(() => {
-        this.close()
-      }, this.opts.keepAliveMs)
-    }
   }
+
+  /**
+   * Keeps the process warm for a follow-up once it has nothing to answer, then ends its input.
+   * A process with background work running is kept until that work ends.
+   */
+  private armIdle(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = null
+    if (this.closed || this.busy || this.background.size > 0) return
+    this.idleTimer = setTimeout(() => {
+      this.close()
+    }, this.opts.keepAliveMs)
+  }
+}
+
+/** The reason a turn ended with an error subtype. */
+function failureOf(result: SDKResultMessage): string {
+  if (result.subtype === 'success') return ''
+  const errors = result.errors.join('; ')
+  return `turn not completed (${result.subtype})${errors ? `: ${errors}` : ''}`
 }
