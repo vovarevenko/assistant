@@ -42,6 +42,7 @@ import {
   within,
 } from '../files.ts'
 import type { Limits } from '../limits.ts'
+import { taskSummary } from '../linear/meta.ts'
 import { logger } from '../log.ts'
 import { programPlaceOf, programPlaces } from '../programs.ts'
 import { folderPath, type ProjectCard } from '../projects.ts'
@@ -1456,7 +1457,28 @@ export class Sessions {
       chat_id: chatId,
       thread_id: threadId ?? null,
     })
-    return { chatId, threadId: threadId ?? null }
+    const target = { chatId, threadId: threadId ?? null }
+    // The first line of the thread of a task: what it is, before any request or answer.
+    const task = session.task_id
+      ? this.store.getTask(session.realm, session.task_id)
+      : undefined
+    if (task) {
+      const summary = taskSummary(task.description)
+      await this.transport
+        .send(
+          target,
+          t('task.intro', {
+            task: `${task.identifier} ${task.title}`.replaceAll(/[[\]]/gu, ''),
+            url: task.url,
+            summary: summary ? `\n${summary}` : '',
+          }),
+          { silent: true },
+        )
+        .catch((error: unknown) => {
+          log.warn('cannot send the task intro', { error })
+        })
+    }
+    return target
   }
 
   /**

@@ -7,6 +7,7 @@ import {
   parseTask,
   renderMeta,
   type TaskMeta,
+  taskSummary,
   withMeta,
 } from '../src/linear/meta.ts'
 import { zonedToEpoch } from '../src/time.ts'
@@ -204,4 +205,33 @@ test('a repeating idle task stays idle', () => {
   assert.ok(next)
   assert.equal(next.run, 'idle')
   assert.equal(next.at, '2027-01-01 00:00')
+})
+
+test('the summary of a task is the first paragraph of its text, short and plain', () => {
+  const description = [
+    '## Footer',
+    '',
+    'Fix the **footer** on [the site](https://example.com) and `check` it. Then more.',
+    '',
+    '```sh',
+    'rm -rf nothing',
+    '```',
+    '',
+    '```assistant',
+    'run: now',
+    '```',
+  ].join('\n')
+  assert.equal(
+    taskSummary(description),
+    'Fix the **footer** on the site and check it. Then more.',
+  )
+  assert.equal(
+    taskSummary('```sh\nls\n```\n\nAfter the code.'),
+    'After the code.',
+  )
+  assert.equal(taskSummary('```sh\nunclosed'), '')
+  assert.equal(taskSummary(null), '')
+  const long = taskSummary('word '.repeat(100))
+  assert.ok(long.length <= 201)
+  assert.ok(long.endsWith('word…'))
 })

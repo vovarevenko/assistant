@@ -47,6 +47,40 @@ const TRUE_WORDS = new Set(['yes', 'true', 'on'])
 
 export const DEFAULT_META: TaskMeta = { run: 'now', report: 'important' }
 
+/**
+ * A short summary of what a task is about: the first paragraph of its human-written text,
+ * without code blocks and the settings block, flattened to one line and cut at a word.
+ */
+export function taskSummary(
+  description: string | null | undefined,
+  limit = 200,
+): string {
+  const { body } = parseTask(description)
+  const text = body
+    // A block that is never closed runs to the end of the text.
+    .replaceAll(/```[\s\S]*?(?:```|$)/gu, '\n\n')
+    .replaceAll(/!?\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replaceAll(/`([^`]*)`/gu, '$1')
+    // A heading says nothing yet: the paragraph under it does.
+    .replaceAll(/^[ \t]*#{1,6}[ \t].*$/gmu, '')
+  const paragraph =
+    text
+      .split(/\n\s*\n/u)
+      .map(part =>
+        part
+          .split(/\r?\n/u)
+          .map(line => line.replace(/^\s*(?:>|[-*+]|\d+[.)])\s+/u, ''))
+          .join(' ')
+          .replaceAll(/\s+/gu, ' ')
+          .trim(),
+      )
+      .find(part => part !== '') ?? ''
+  if (paragraph.length <= limit) return paragraph
+  const cut = paragraph.slice(0, limit)
+  const space = cut.lastIndexOf(' ')
+  return `${(space > limit / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/u, '')}…`
+}
+
 /** Splits an issue description into the task settings and the human-written text. */
 export function parseTask(description: string | null | undefined): {
   meta: TaskMeta

@@ -127,6 +127,7 @@
 
   "task.startFailed": "⚠️ Не удалось запустить задачу {task}: {reason}",
   "task.stopped": "Работа остановлена.",
+  "task.intro": "📌 [{task}]({url}){summary}",
   "task.noText": "Без текста.",
 
   "events.title": "Событие: {source}",
