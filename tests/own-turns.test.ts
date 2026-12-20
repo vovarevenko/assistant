@@ -15,8 +15,9 @@ import {
   type TurnInput,
   type TurnOutcome,
 } from '../src/sessions/live.ts'
-import { Store } from '../src/store.ts'
-import { FakeTransport } from './helpers.ts'
+import { GATEWAY_EVENT, Sessions } from '../src/sessions/service.ts'
+import { type SessionRow, Store } from '../src/store.ts'
+import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
 
 // --- The process: which result answers which input ------------------------------------------
 
@@ -294,4 +295,127 @@ test('background work is known until the process exits, even after its input end
   process.end()
   await tick()
   assert.deepEqual(live.backgroundWork, [])
+})
+
+// --- The gateway: who hears of a turn the process ran by itself -------------------------------
+
+interface Internals {
+  spawn: (row: SessionRow) => { push: (input: TurnInput) => void }
+  finishTurn: (id: string, ended: TurnOutcome) => Promise<void>
+  live: Map<string, unknown>
+}
+
+async function setup(store: Store = new Store(':memory:')) {
+  const config = testConfig()
+  const transport = new FakeTransport()
+  const realms = testRealms(config)
+  await realms.main.home.ensure()
+  const make = () => {
+    const sessions = new Sessions({
+      config,
+      store,
+      transport,
+      limits: new Limits(store),
+      realms,
+    })
+    const internals = sessions as unknown as Internals
+    internals.spawn = row => ({
+      push: input => {
+        inputs.push({ session: row.id, text: input.text, origin: input.origin })
+      },
+    })
+    return { sessions, internals }
+  }
+  const inputs: { session: string; text: string; origin: string }[] = []
+  const parent = store.createSession({
+    kind: 'assistant',
+    cwd: realms.main.home.dir,
+    chatId: PRIMARY_ID,
+    threadId: 4,
+    title: 'Talk',
+  })
+  const executor = store.createSession({
+    kind: 'executor',
+    cwd: '/w/hop-movies',
+    project: 'hop-movies',
+    title: 'hop-movies · Round 2',
+    parentId: parent.id,
+    claudeSessionId: 'c-exec',
+  })
+  return { store, inputs, parent, executor, make, realms }
+}
+
+const ownTurn = (overrides: Partial<TurnOutcome> = {}): TurnOutcome => ({
+  ok: true,
+  interrupted: false,
+  text: 'iOS I1 is green; I2 goes on.',
+  claudeUuid: 'answer-1',
+  durationMs: 1,
+  inputs: [],
+  neverStarted: false,
+  historyNotice: false,
+  ...overrides,
+})
+
+test('the assistant hears of a turn its executor ran by itself, unless the executor still waits', async () => {
+  const { inputs, parent, executor, make } = await setup()
+  const { sessions, internals } = make()
+
+  sessions.setTurnStatus(executor.id, {
+    status: 'waiting',
+    note: 'I2 runs',
+    tasks: [],
+  })
+  await internals.finishTurn(executor.id, ownTurn())
+  assert.equal(inputs.length, 0, 'a turn that still waits wakes nobody')
+
+  internals.live.set(executor.id, {
+    busy: false,
+    isClosed: false,
+    backgroundWork: ['hop-movies-ios-round'],
+  })
+  sessions.setTurnStatus(executor.id, {
+    status: 'question',
+    note: 'Restart the iOS workflow?',
+    tasks: [],
+  })
+  await internals.finishTurn(
+    executor.id,
+    ownTurn({ text: 'The iOS workflow failed at I2.' }),
+  )
+  assert.equal(inputs.length, 1)
+  const [event] = inputs
+  assert.equal(event?.session, parent.id)
+  assert.ok(event.text.startsWith(GATEWAY_EVENT))
+  assert.match(event.text, /started this turn by itself/u)
+  assert.match(event.text, /The iOS workflow failed at I2\./u)
+  assert.match(
+    event.text,
+    /Turn status: question — Restart the iOS workflow\?/u,
+  )
+  assert.match(event.text, /still running: hop-movies-ios-round/u)
+
+  // A turn that failed, such as one cut by the usage limit, is told whatever its status.
+  internals.live.delete(executor.id)
+  await internals.finishTurn(
+    executor.id,
+    ownTurn({ ok: false, text: "You've hit your 5-hour limit" }),
+  )
+  assert.equal(inputs.length, 2)
+  assert.match(inputs[1]?.text ?? '', /finished its turn with an error/u)
+})
+
+test('a turn that answered the assistant names a missing status', async () => {
+  const { inputs, executor, make } = await setup()
+  const { internals } = make()
+  await internals.finishTurn(
+    executor.id,
+    ownTurn({
+      text: '',
+      inputs: [{ text: 'Check them', origin: 'assistant' }],
+    }),
+  )
+  assert.equal(inputs.length, 1)
+  assert.match(inputs[0]?.text ?? '', /\(no text\)/u)
+  assert.match(inputs[0]?.text ?? '', /Turn status: none declared/u)
 })

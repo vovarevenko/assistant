@@ -1086,16 +1086,22 @@ export class Sessions {
     this.drain()
   }
 
-  /** The session that hears how this turn ended: the parent, when the turn answered it. */
+  /**
+   * The session that hears how this turn ended: the parent, when the turn answered it. A turn the
+   * process ran by itself, when its background work ended or another Claude Code session wrote to
+   * it, answers nobody: the parent hears of it unless it ended well and still waits (`status`).
+   */
   private parentToTell(
     session: SessionRow,
     outcome: TurnOutcome,
+    status: string | undefined,
   ): SessionRow | undefined {
-    if (
-      !session.parent_id ||
-      !outcome.inputs.some(input => input.origin === 'assistant')
-    )
-      return undefined
+    if (!session.parent_id) return undefined
+    const answered = outcome.inputs.some(input => input.origin === 'assistant')
+    const byItself =
+      outcome.inputs.length === 0 &&
+      !(outcome.ok && !outcome.interrupted && status === 'waiting')
+    if (!answered && !byItself) return undefined
     return this.store.getSession(session.parent_id)
   }
 
@@ -1144,7 +1150,9 @@ export class Sessions {
       turn_status: status?.status ?? '',
       turn_note: status ? clip(status.note, SUMMARY_LIMIT) : '',
       waiting_tasks: status?.tasks.join(', ') ?? '',
-      handoff: this.parentToTell(session, outcome) ? 'pending' : '',
+      handoff: this.parentToTell(session, outcome, status?.status)
+        ? 'pending'
+        : '',
       ...resume,
     })
     if (lastTurn !== 'ok') return
@@ -1163,22 +1171,42 @@ export class Sessions {
 
   /** Tells the assistant session that started an executor how its turn ended. */
   private notifyParent(session: SessionRow, outcome: TurnOutcome): void {
-    const parent = this.parentToTell(session, outcome)
     const current = this.store.getSession(session.id)
+    const parent = current
+      ? this.parentToTell(session, outcome, current.turn_status || undefined)
+      : undefined
     if (!parent || !current) return
     const verdict = outcome.interrupted
       ? 'was stopped'
       : outcome.ok
         ? 'finished its turn'
         : 'finished its turn with an error'
+    const byItself =
+      outcome.inputs.length === 0
+        ? ' It started this turn by itself: its background work ended, or another Claude Code session wrote to it.'
+        : ''
+    const status =
+      outcome.ok && !outcome.interrupted
+        ? current.turn_status
+          ? `Turn status: ${current.turn_status}${current.turn_note ? ` — ${current.turn_note}` : ''}`
+          : 'Turn status: none declared, so the outcome of the turn is unclear.'
+        : undefined
+    const work = this.live.get(session.id)?.backgroundWork ?? []
     const text = [
       GATEWAY_EVENT,
-      `Session "${session.title}" (${shortId(session.id)}) of project ${session.project ?? '—'} ${verdict}.`,
+      `Session "${session.title}" (${shortId(session.id)}) of project ${session.project ?? '—'} ${verdict}.${byItself}`,
       '',
       'Result:',
       outcome.text.length > EVENT_TEXT_LIMIT
         ? `${outcome.text.slice(0, EVENT_TEXT_LIMIT)}…`
-        : outcome.text,
+        : outcome.text || '(no text)',
+      ...(status ? ['', status] : []),
+      ...(work.length > 0
+        ? [
+            '',
+            `Its background work is still running: ${work.join('; ')}. The session takes up its end in a turn of its own, and the gateway sends another event when such a turn ends with something other than waiting.`,
+          ]
+        : []),
       '',
       'Your reply goes to the owner in this thread. Finish what is left to do, then tell the owner the outcome in a sentence or two.',
     ].join('\n')
