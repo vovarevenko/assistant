@@ -528,3 +528,78 @@ test('a reported run frees its session though a repeating task stays open', asyn
     /the run of this session is reported done, the task now waits for its next run and does not hold this session/,
   )
 })
+
+test('a quiet report of a task goes to the background in full', async () => {
+  const config = testConfig()
+  const store = new Store(':memory:')
+  let listener: TurnListener | undefined
+  const notices: { markdown: string; silent: boolean | undefined }[] = []
+  const sessions = {
+    onTurnEnd: (added: TurnListener) => {
+      listener = added
+    },
+    takeReport: () => undefined,
+    notify: (markdown: string, options: { silent?: boolean }) => {
+      notices.push({ markdown, silent: options.silent })
+      return Promise.resolve(true)
+    },
+  } as unknown as Sessions
+  const api = {
+    createComment: () => Promise.resolve(),
+  } as unknown as LinearApi
+  const projects = {} as unknown as Projects
+  const tasks = new Tasks({ config, store, api, projects })
+  tasks.setState = task => Promise.resolve(task)
+  const runner = new TaskRunner({
+    config,
+    store,
+    tasks,
+    api,
+    sessions,
+    limits: new Limits(store),
+    projects,
+  })
+  assert.equal(runner.realm, 'main')
+  const task = store.upsertTask({
+    realm: 'main',
+    id: 'issue-2',
+    identifier: 'A-2',
+    title: 'Weekly notes',
+    url: 'https://linear.app/x/issue/A-2',
+    description: '```assistant\nrun: now\n```',
+    state_type: 'started',
+    team_id: 'team',
+    due_date: null,
+    linear_project_id: null,
+    updated_at: '2026-12-10T09:00:00.000Z',
+  })
+  const session = store.createSession({
+    kind: 'assistant',
+    cwd: '/home',
+    chatId: 5,
+    threadId: 7,
+    taskId: task.id,
+  })
+  const text = [
+    'First line of the result, which goes on for a while to pass any short limit of a line.',
+    ...Array.from(
+      { length: 40 },
+      (_, index) => `Detail ${String(index)} of the run.`,
+    ),
+  ].join('\n')
+  assert.ok(listener)
+  await listener(session, {
+    ok: true,
+    interrupted: false,
+    text,
+    claudeUuid: null,
+    durationMs: 1,
+    inputs: [{ text: 'brief', origin: 'scheduler' }],
+    neverStarted: false,
+    historyNotice: false,
+  })
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0]?.silent, true)
+  assert.ok(notices[0].markdown.endsWith(`\n\n${text}`))
+  assert.ok(!notices[0].markdown.includes('…'))
+})

@@ -153,6 +153,21 @@ test('the next events wait while a batch is at work, and a batch that went well 
   assert.match(inputs[1]?.text ?? '', /Second/u)
 })
 
+test('a long result of a batch goes to the background in full', async () => {
+  const { events, write, inputs, transport, finish } = await setup()
+  write('one.txt', 'First')
+  events.look()
+  const text = Array.from(
+    { length: 400 },
+    (_, index) => `Sentence number ${String(index)} of the long result.`,
+  ).join(' ')
+  await finish(inputs[0]?.session ?? '', { text })
+  const notice = transport.sent.at(-1)
+  assert.equal(notice?.options?.silent, true)
+  assert.ok(notice.markdown.endsWith(text), 'the result is not cut')
+  assert.ok(!notice.markdown.includes('…'))
+})
+
 test('a batch that needs the owner gets a thread of its own and lives on', async () => {
   const { events, write, inputs, store, transport, sessions, finish } =
     await setup()

@@ -51,11 +51,6 @@ export interface TickResult {
   idle?: TaskRow
 }
 
-function firstLine(text: string, limit = 200): string {
-  const line = text.trim().split('\n')[0] ?? ''
-  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
-}
-
 /**
  * Executes the tasks of one realm: decides when each issue delegated to its assistant runs,
  * starts a session of the realm for it and writes the outcome back to the realm's Linear and,
@@ -427,10 +422,8 @@ export class TaskRunner {
       return
     }
     if (meta.report !== 'silent') {
-      await this.notify(
-        `✅ ${link} ${task.title} — ${firstLine(report.summary)}`,
-        true,
-      )
+      // The report goes whole: the thread of background work is where the owner reads it.
+      await this.notify(`✅ ${link} ${task.title}\n\n${report.summary}`, true)
     }
     // Nothing more will happen in a finished session that has no chat.
     const current = store.getSession(session.id)
