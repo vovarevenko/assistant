@@ -2409,6 +2409,7 @@ export class Sessions {
         queued: queued.has(session.id),
         since: this.turnStarted.get(session.id),
         asking: this.asking.has(session.id),
+        background: (this.live.get(session.id)?.backgroundWork.length ?? 0) > 0,
       }),
       restart: this.restartWait(realm.key),
     })

@@ -75,6 +75,7 @@
   "summary.minutes": "{minutes} мин",
   "summary.queued": "в очереди",
   "summary.asking": "ждёт подтверждения",
+  "summary.background": "фоновая работа",
   "summary.restart": "Перезапуск ассистента, ждёт {minutes} мин из {limit}",
   "summary.restartSoon": "Перезапуск ассистента, начинается",
   "summary.schedule": "Расписание:",

@@ -17,6 +17,8 @@ import {
 } from '../src/sessions/live.ts'
 import { GATEWAY_EVENT, Sessions } from '../src/sessions/service.ts'
 import { type SessionRow, Store } from '../src/store.ts'
+import { quickSummary } from '../src/summary.ts'
+import { t } from '../src/texts.ts'
 import { FakeTransport, PRIMARY_ID, testConfig, testRealms } from './helpers.ts'
 
 // --- The process: which result answers which input ------------------------------------------
@@ -418,4 +420,27 @@ test('a turn that answered the assistant names a missing status', async () => {
   assert.equal(inputs.length, 1)
   assert.match(inputs[0]?.text ?? '', /\(no text\)/u)
   assert.match(inputs[0]?.text ?? '', /Turn status: none declared/u)
+})
+
+test('the summary lists a session whose background work runs after its turn', () => {
+  const store = new Store(':memory:')
+  const session = store.createSession({
+    kind: 'executor',
+    cwd: '/w/hop-movies',
+    project: 'hop-movies',
+    title: 'hop-movies · Round 2',
+  })
+  const config = testConfig()
+  const text = quickSummary({
+    now: Date.now(),
+    timezone: 'Europe/Berlin',
+    language: 'ru',
+    sessions: [session],
+    tasks: [],
+    limits: new Limits(store).current(),
+    policy: config.limits,
+    work: () => ({ running: false, queued: false, background: true }),
+  })
+  assert.match(text, new RegExp(t('summary.working'), 'u'))
+  assert.match(text, new RegExp(t('summary.background'), 'u'))
 })

@@ -88,6 +88,8 @@ export interface QuickSummaryInput {
     queued: boolean
     since?: number
     asking?: boolean
+    /** Background work of its process (workflows, agents, commands) runs after its turn ended. */
+    background?: boolean
   }
   /** The restart that waits for running turns, while it waits. */
   restart?: RestartWait
@@ -228,19 +230,20 @@ function working(input: QuickSummaryInput): string[] {
         .map(session => ({ session, state: work(session) }))
     : []
   const running = states
-    .filter(({ state }) => state.running)
+    .filter(({ state }) => state.running || state.background === true)
     .toSorted(
       (a, b) => (a.state.since ?? Infinity) - (b.state.since ?? Infinity),
     )
   const line = ({ session, state }: (typeof running)[number]) => {
     const parts = [threadName(session, input)]
-    if (state.since !== undefined)
+    if (state.running && state.since !== undefined)
       parts.push(
         t('summary.minutes', {
           minutes: minutesBetween(state.since, input.now),
         }),
       )
     if (state.asking) parts.push(t('summary.asking'))
+    if (!state.running) parts.push(t('summary.background'))
     return parts.join(', ')
   }
   const queued = states

@@ -406,6 +406,7 @@ test('a stopping gateway with no turn in progress stops at once', async () => {
 interface FakeProcess {
   busy: boolean
   isClosed: boolean
+  backgroundWork: string[]
   pushed: string[]
   push: (input: TurnInput) => void
   release: () => TurnInput[]
@@ -416,6 +417,7 @@ function fakeProcess(busy: boolean): FakeProcess {
   const made: FakeProcess = {
     busy,
     isClosed: false,
+    backgroundWork: [],
     pushed: [],
     push: input => {
       made.pushed.push(input.text)
