@@ -72,6 +72,7 @@
 | Домен в Cloudflare                                 | публичный адрес для вебхуков Linear                             | только вместе с Linear      |
 | Apple ID с паролем приложения                      | календарь и почта iCloud                                        | нет                         |
 | Участие в Apple Developer Program                  | ключ MusicKit для [Apple Music](#apple-music)                   | нет                         |
+| Отдельный бесплатный аккаунт Bitwarden             | пароли для входа на сайты, [браузеры](docs/browser.md)          | нет                         |
 
 ---
 
@@ -349,13 +350,14 @@ curl https://assistant.example.com/healthz # → ok
 
 Инструмент включается, когда его переменные заполнены в `.env`; после правки выполните `ctl restart`.
 
-| Инструмент                          | Переменные                                                            | Где взять                                                    |
-| ----------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------ |
-| Календарь iCloud, включая общие     | `ICLOUD_USERNAME`, `ICLOUD_APP_PASSWORD`                              | Apple ID и пароль приложения с <https://account.apple.com>   |
-| Почта iCloud (IMAP)                 | те же; `ICLOUD_MAIL_USERNAME`, если Apple ID — не адрес iCloud        | тот же пароль приложения; логин — адрес ящика `@icloud.com`  |
-| Календари по подписке               | те же; `ICLOUD_CALENDAR_SUBSCRIPTIONS` — адреса, которых нет в iCloud | адрес подписки (`webcal://…`) из настроек календаря          |
-| Cloudflare: состояние выкладок, DNS | `CLOUDFLARE_API_TOKEN`                                                | **My Profile → API Tokens**; права на чтение Pages и Workers |
-| Apple Music для всех контуров       | `APPLE_MUSIC_TEAM_ID`, `APPLE_MUSIC_KEY_ID`, `APPLE_MUSIC_KEY_FILE`   | раздел [Apple Music](#apple-music)                           |
+| Инструмент                          | Переменные                                                            | Где взять                                                             |
+| ----------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Календарь iCloud, включая общие     | `ICLOUD_USERNAME`, `ICLOUD_APP_PASSWORD`                              | Apple ID и пароль приложения с <https://account.apple.com>            |
+| Почта iCloud (IMAP)                 | те же; `ICLOUD_MAIL_USERNAME`, если Apple ID — не адрес iCloud        | тот же пароль приложения; логин — адрес ящика `@icloud.com`           |
+| Календари по подписке               | те же; `ICLOUD_CALENDAR_SUBSCRIPTIONS` — адреса, которых нет в iCloud | адрес подписки (`webcal://…`) из настроек календаря                   |
+| Cloudflare: состояние выкладок, DNS | `CLOUDFLARE_API_TOKEN`                                                | **My Profile → API Tokens**; права на чтение Pages и Workers          |
+| Apple Music для всех контуров       | `APPLE_MUSIC_TEAM_ID`, `APPLE_MUSIC_KEY_ID`, `APPLE_MUSIC_KEY_FILE`   | раздел [Apple Music](#apple-music)                                    |
+| Браузеры и хранилище паролей        | `BROWSERS`; `BW_CLIENTID`, `BW_CLIENTSECRET`, `BW_PASSWORD`           | отдельный аккаунт Bitwarden; всё в [docs/browser.md](docs/browser.md) |
 
 Почта включается вместе с календарём и работает через `imap.mail.me.com:993`. Ассистент ищет письма и считает их по отправителям по заголовкам, не читая тел; текст письма он сохраняет в файл и передаёт субагенту `reader`. Перемещение, удаление в корзину и пометку писем, а также отписку от рассылки (по заголовкам `List-Unsubscribe`: POST по RFC 8058 или GET по https-ссылке, без mailto) шлюз выполняет только после вашего подтверждения кнопкой. Отправлять письма ассистент не умеет. Если Apple ID — адрес другого сервиса (например, Gmail), впишите в `ICLOUD_MAIL_USERNAME` адрес ящика iCloud; для адреса `@icloud.com`, `@me.com` или `@mac.com` шлюз сам попробует и полный адрес, и имя без домена.
 
@@ -793,6 +795,8 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-unconfined
 **Команде проекта не хватает доступа в сеть.** В песочнице разрешены GitHub и реестры пакетов. Остальные домены добавляются в `SANDBOX_EXTRA_DOMAINS` через запятую, например `cdn.playwright.dev`; после правки выполните `ctl restart`.
 
 **Фоновые задачи не запускаются.** `/status` показывает недельный лимит и ждут ли idle-задачи. Фоновые задачи ждут, пока 5-часовое окно занято на `LIMIT_BACKGROUND_PAUSE_PERCENT` процентов и больше, пока заняты все места для фоновой работы и пока работает `BACKGROUND_MAX_TOTAL_TURNS` ходов всех видов (см. [docs/background.md](docs/background.md)); несрочные запускаются только на свободном недельном лимите.
+
+**Браузер не открывает страницы или хранилище паролей не читается.** `ctl doctor` проверяет оба браузера от имени ассистента и исполнителя и вход в Bitwarden каждого контура. Частые причины — не установлены системные библиотеки или шрифты Chromium; команды и остальные случаи — в [docs/browser.md](docs/browser.md#если-что-то-не-работает).
 
 **Ассистент не видит Linear.** `ctl doctor` покажет для каждого контура с Linear, установлено ли приложение и можно ли делегировать агенту задачи. Ссылку на установку печатает `ctl linear-url`, для контура `2` — `ctl linear-url 2`. Если ассистент контура говорит, что Linear не подключён, проверьте, что `LINEAR_CLIENT_ID` и `LINEAR_CLIENT_SECRET` заданы в файле этого контура, а не только в `.env`.
 
