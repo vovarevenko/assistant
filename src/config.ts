@@ -11,6 +11,7 @@ import { parseEnv } from 'node:util'
 
 import { z } from 'zod'
 
+import type { VaultAccount } from './browser/vault.ts'
 import { closedReal, inboxRoot, within } from './files.ts'
 
 /** Repository root: the directory that contains `src/`. */
@@ -93,6 +94,13 @@ const EnvSchema = z.object({
   APPLE_MUSIC_TEAM_ID: z.string().optional(),
   APPLE_MUSIC_KEY_ID: z.string().optional(),
   APPLE_MUSIC_KEY_FILE: z.string().optional(),
+
+  BROWSERS: z.enum(['on', 'off']).default('on'),
+  BROWSER_IDLE_MINUTES: positiveInt(10),
+  BW_CLIENTID: z.string().optional(),
+  BW_CLIENTSECRET: z.string().optional(),
+  BW_PASSWORD: z.string().optional(),
+  BW_SERVER: z.string().optional(),
 })
 
 /** Every environment variable the gateway understands. */
@@ -124,6 +132,10 @@ export const REALM_KEYS: readonly string[] = [
   'LINEAR_AUTH',
   'LINEAR_TEAM_KEY',
   'LINEAR_POLL_MINUTES',
+  'BW_CLIENTID',
+  'BW_CLIENTSECRET',
+  'BW_PASSWORD',
+  'BW_SERVER',
 ]
 
 /**
@@ -246,6 +258,14 @@ export interface Config {
     /** Feed addresses of subscribed calendars that iCloud does not give over CalDAV. */
     calendarSubscriptions: string[]
     cloudflareToken?: string
+    /** The owner's password vault in Bitwarden: the Chromium of the assistant types from it. */
+    bitwarden?: VaultAccount
+  }
+  /** The browser tools of every session (see `src/browser/servers.ts`). */
+  browsers: {
+    enabled: boolean
+    /** Chromium closes after this many minutes without a tool call. */
+    idleMinutes: number
   }
   /**
    * The MusicKit key of the instance, set in `.env` only. The gateway signs developer tokens
@@ -361,6 +381,15 @@ export function parseConfig(
     problems.push(
       'APPLE_MUSIC_TEAM_ID, APPLE_MUSIC_KEY_ID and APPLE_MUSIC_KEY_FILE are set together',
     )
+  }
+  const vault = [e.BW_CLIENTID, e.BW_CLIENTSECRET, e.BW_PASSWORD]
+  if (vault.some(Boolean) && !vault.every(Boolean)) {
+    problems.push(
+      'BW_CLIENTID, BW_CLIENTSECRET and BW_PASSWORD are set together',
+    )
+  }
+  if (e.BW_SERVER && !/^https:\/\/[^/\s]+/i.test(e.BW_SERVER)) {
+    problems.push('BW_SERVER: expected an https:// address')
   }
   if (problems.length > 0) {
     throw new ConfigError(`Invalid ${source}:\n  ${problems.join('\n  ')}`)
@@ -496,6 +525,19 @@ export function parseConfig(
           : undefined,
       calendarSubscriptions: subscriptions,
       cloudflareToken: e.CLOUDFLARE_API_TOKEN,
+      bitwarden:
+        e.BW_CLIENTID && e.BW_CLIENTSECRET && e.BW_PASSWORD
+          ? {
+              clientId: e.BW_CLIENTID,
+              clientSecret: e.BW_CLIENTSECRET,
+              password: e.BW_PASSWORD,
+              ...(e.BW_SERVER ? { server: e.BW_SERVER } : {}),
+            }
+          : undefined,
+    },
+    browsers: {
+      enabled: e.BROWSERS === 'on',
+      idleMinutes: e.BROWSER_IDLE_MINUTES,
     },
     appleMusic: musicKey,
   }

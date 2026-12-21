@@ -26,6 +26,7 @@ import {
 } from '../agent/permissions.ts'
 import { assistantPrompt, executorPrompt, shortId } from '../agent/prompt.ts'
 import { closedPaths, executorHome, PROCESSES } from '../agent/settings.ts'
+import { browserServers } from '../browser/servers.ts'
 import { awaitsClone, cloneProject } from '../clone.ts'
 import { type Config, MAIN_REALM } from '../config.ts'
 import {
@@ -879,6 +880,10 @@ export class Sessions {
           connectorServers[connector.name] =
             typeof server === 'function' ? server() : server
       }
+    } else {
+      // A browser is no personal tool: an executor gets its own, with a profile of its own and
+      // without the vault.
+      Object.assign(connectorServers, browserServers(realm.config, 'executor'))
     }
 
     this.startedElsewhere.delete(session.id)

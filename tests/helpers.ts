@@ -36,6 +36,9 @@ export const BASE_ENV: Record<string, string> = {
   TELEGRAM_BOT_TOKEN: '123:test-token',
   TELEGRAM_ALLOWED_USER_IDS: [PRIMARY_ID, SECOND_ID].join(', '),
   CLAUDE_CODE_OAUTH_TOKEN: 'test-oauth-token',
+  // Whether a checkout has the browser programs in `.tools/` must not change the tests; the
+  // browser tests turn them on with programs of their own.
+  BROWSERS: 'off',
 }
 
 /** A configuration whose data lives in a fresh temporary directory. */

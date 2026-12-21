@@ -1,5 +1,11 @@
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk'
 
+import {
+  browserFolders,
+  browserServers,
+  CHROMIUM,
+  LIGHTPANDA,
+} from './browser/servers.ts'
 import type { Config } from './config.ts'
 import { inboxRoot } from './files.ts'
 import { mailServer } from './mail.ts'
@@ -108,6 +114,27 @@ export function enabledConnectors(
         url: 'https://mcp.cloudflare.com/mcp',
         headers: { Authorization: `Bearer ${cloudflareToken}` },
       },
+    })
+  }
+  const browsers = browserServers(config, 'assistant')
+  const chromium = browsers[CHROMIUM]
+  if (chromium) {
+    const vault = config.connectors.bitwarden
+      ? ' The owner’s password vault (Bitwarden) is connected: `vault_list` gives its entries and the references to type, never the values; a reference is typed only on a page of the entry’s website.'
+      : ''
+    connectors.push({
+      name: CHROMIUM,
+      summary: `Chromium, the main browser: tools \`mcp__chromium__*\` (Playwright). A full headless browser with a persistent profile, so sign-ins stay between sessions; it starts on the first call and closes after ${String(config.browsers.idleMinutes)} min without calls, and one Chromium runs on the server at a time. \`browser_submit\` is the click that pays, books, sends or publishes on the owner’s behalf: the owner confirms it. Saved screenshots and downloads lie in ${browserFolders(config, 'assistant').files}.${vault}`,
+      server: chromium,
+    })
+  }
+  const lightpanda = browsers[LIGHTPANDA]
+  if (lightpanda) {
+    connectors.push({
+      name: LIGHTPANDA,
+      summary:
+        'Lightpanda, the light browser for reading only: tools `mcp__lightpanda__*` (goto, markdown, links, extract and the like). No sign-in, clicks or forms; a page that needs much JavaScript may come out incomplete.',
+      server: lightpanda,
     })
   }
   const { music } = services

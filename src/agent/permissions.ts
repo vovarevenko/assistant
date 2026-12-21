@@ -1,5 +1,7 @@
 import { sep } from 'node:path'
 
+import { SUBMIT_TOOL } from '../browser/proxy.ts'
+import { CHROMIUM, LIGHTPANDA, LIGHTPANDA_TOOLS } from '../browser/servers.ts'
 import { plain, realWithin } from '../files.ts'
 import type { SessionKind } from '../store.ts'
 import { t } from '../texts.ts'
@@ -40,6 +42,27 @@ const READING_TOOLS: Record<string, ReadonlySet<string>> = {
     'recent',
     'recommendations',
   ]),
+  // Lightpanda is the browser for reading; its server offers nothing else.
+  [LIGHTPANDA]: new Set(LIGHTPANDA_TOOLS),
+}
+
+/**
+ * The browser call that acts on behalf of the owner: a click that pays, books, sends or
+ * publishes. Every other Chromium call stays inside the browser or only reads, signing in with
+ * the vault included, and runs on its own.
+ */
+const isSubmit = (mcp: { server: string; tool: string }): boolean =>
+  mcp.server === CHROMIUM && mcp.tool === SUBMIT_TOOL
+
+/** Verdict on a browser call for either profile, or undefined when the call is not one. */
+function browserVerdict(mcp: {
+  server: string
+  tool: string
+}): Verdict | undefined {
+  if (mcp.server === CHROMIUM) return isSubmit(mcp) ? 'ask' : 'allow'
+  if (mcp.server === LIGHTPANDA)
+    return READING_TOOLS[LIGHTPANDA]?.has(mcp.tool) ? 'allow' : 'ask'
+  return undefined
 }
 
 /** Words in a connector tool name that mark an outward or irreversible action. */
@@ -76,6 +99,8 @@ export function classifyAssistantCall(
   if (mcp) {
     if (mcp.server === 'assistant')
       return CONFIRM_GATEWAY_TOOLS.has(mcp.tool) ? 'ask' : 'allow'
+    const browser = browserVerdict(mcp)
+    if (browser) return browser
     const reading = READING_TOOLS[mcp.server]
     if (reading) return reading.has(mcp.tool) ? 'allow' : 'ask'
     return RISKY_NAME.test(mcp.tool) ? 'ask' : 'allow'
@@ -101,7 +126,11 @@ export function classifyExecutorCall(
   sandbox = true,
 ): Verdict {
   const mcp = mcpParts(toolName)
-  if (mcp) return mcp.server === 'bridge' ? 'allow' : 'ask'
+  if (mcp) {
+    if (mcp.server === 'bridge') return 'allow'
+    // The executor's browsers have a profile of their own and no vault: nothing personal.
+    return browserVerdict(mcp) ?? 'ask'
+  }
   if (toolName === 'Bash')
     return sandbox && leavesSandbox(input) ? 'ask' : 'allow'
   return FILE_TOOLS.has(toolName) ? 'ask' : 'allow'
