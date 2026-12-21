@@ -19,7 +19,11 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 
-import { chromiumUserAgent } from './fingerprint.ts'
+import {
+  AUTOMATION_ARGS,
+  chromiumUserAgent,
+  IGNORED_DEFAULT_ARGS,
+} from './fingerprint.ts'
 import { takeLock } from './lock.ts'
 import {
   BrowserProxy,
@@ -158,7 +162,9 @@ async function launch(): Promise<BrowserContext> {
         '--disable-dev-shm-usage',
         `--disk-cache-size=${String(DISK_CACHE_BYTES)}`,
         '--renderer-process-limit=2',
+        ...AUTOMATION_ARGS,
       ],
+      ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
       downloadsPath: join(files, 'downloads'),
       acceptDownloads: true,
       ...(args.locale ? { locale: args.locale } : {}),

@@ -1,8 +1,13 @@
 // What Chromium tells a site about being driven by a program, and what the Chromium server hides.
 // Sites behind Cloudflare and similar services refuse a browser that names itself
-// `HeadlessChrome` in its user agent.
+// `HeadlessChrome` in its user agent, or that sets `navigator.webdriver`.
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+
+/** Arguments that keep Blink from setting `navigator.webdriver`. */
+export const AUTOMATION_ARGS = ['--disable-blink-features=AutomationControlled']
+/** Default arguments of Playwright left out: `--enable-automation` sets `navigator.webdriver` too. */
+export const IGNORED_DEFAULT_ARGS = ['--enable-automation']
 
 /**
  * The user agent of the headless shell Playwright installs, without `HeadlessChrome`. `load`
