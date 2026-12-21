@@ -9,7 +9,7 @@
 #   - creates the two unix users (the gateway and the executor) and their shared group;
 #   - creates the data and workspace directories with the right owners;
 #   - allows the gateway to start processes as the executor through one launcher;
-#   - installs dependencies and the systemd unit (enabled, not started);
+#   - installs dependencies, the browser tools and the systemd unit (enabled, not started);
 #   - on Ubuntu, replaces the AppArmor profile for bwrap if it keeps the sandbox from starting.
 set -euo pipefail
 
@@ -151,6 +151,15 @@ done
 
 step "Dependencies"
 as_user "$GATEWAY_USER" pnpm --dir "$ROOT" install --frozen-lockfile
+
+step "Browsers"
+# The libraries and fonts the headless shell of Chromium needs; see docs/browser.md.
+apt-get install -y -qq libasound2t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
+  libgbm1 libnspr4 libnss3 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
+  libxrandr2 fontconfig fonts-liberation fonts-dejavu-core ||
+  say "WARNING: the libraries of Chromium could not be installed, see docs/browser.md."
+as_user "$GATEWAY_USER" "$ROOT/scripts/tools.sh" ||
+  say "WARNING: the browser tools are incomplete, see docs/browser.md."
 
 step "The systemd service"
 sed "s|/opt/assistant|$ROOT|g" "$ROOT/deploy/systemd/assistant.service" > /etc/systemd/system/assistant.service

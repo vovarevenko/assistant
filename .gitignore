@@ -8,6 +8,9 @@
 node_modules/
 .eslintcache
 
+# Browser tools installed by scripts/tools.sh
+.tools/
+
 # State of the oh-my-claudecode plugin. Listed here and not only in a personal global ignore,
 # because the formatter reads this file and would otherwise check the plugin's JSON.
 .omc/

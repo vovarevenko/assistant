@@ -38,6 +38,11 @@ if ! pnpm install --frozen-lockfile || ! pnpm run check:types || ! pnpm run chec
   exit 1
 fi
 
+# The browser tools are optional: a failure leaves the gateway without them, not without the update.
+if ! "$ROOT/scripts/tools.sh"; then
+  say "WARNING: the browser tools are incomplete, see docs/browser.md. The update goes on."
+fi
+
 mkdir -p "$state"
 printf '{"previous":"%s","current":"%s"}\n' "$previous" "$target" > "$state/update.json"
 
