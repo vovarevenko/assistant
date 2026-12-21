@@ -3,6 +3,7 @@ import {
   accessSync,
   constants,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   statSync,
@@ -16,6 +17,20 @@ import { launcherPath } from './agent/options.ts'
 import { probe } from './agent/probe.ts'
 import { executorHome } from './agent/settings.ts'
 import { runAsUser } from './agent/spawn.ts'
+import {
+  type CheckResult,
+  checkServer,
+  type ToolCall,
+} from './browser/check.ts'
+import {
+  browserFolders,
+  browserServers,
+  CHROMIUM,
+  installedTools,
+  LIGHTPANDA,
+  toolPaths,
+} from './browser/servers.ts'
+import { hostsOf, Vault } from './browser/vault.ts'
 import { type Config, ConfigError, loadConfigs, MAIN_REALM } from './config.ts'
 import { realWithin } from './files.ts'
 import { gitEnvironment } from './home.ts'
@@ -440,6 +455,118 @@ function checks(config: Config, configs: Config[]): Check[] {
         } finally {
           store.close()
         }
+      },
+    })
+  }
+  list.push(...browserChecks(config, configs))
+  return list
+}
+
+/** The page the browser checks open. */
+const CHECK_PAGE = 'https://example.com/'
+
+/** The calls that open the check page in a browser and read it back. */
+const browserCalls: Record<string, ToolCall[]> = {
+  [CHROMIUM]: [{ name: 'browser_navigate', arguments: { url: CHECK_PAGE } }],
+  [LIGHTPANDA]: [
+    { name: 'goto', arguments: { url: CHECK_PAGE } },
+    { name: 'getUrl' },
+  ],
+}
+
+/** What a browser server answered to the check calls, or why it failed. */
+function readsPage(result: CheckResult): string {
+  const failed = result.calls.find(call => call.isError)
+  if (failed) throw new Error(failed.text.slice(0, 400))
+  if (!result.calls.some(call => call.text.includes('example.com')))
+    throw new Error(
+      `the page did not open: ${result.calls.map(call => call.text).join(' ')}`,
+    )
+  return `opens ${CHECK_PAGE} (${String(result.tools.length)} tools)`
+}
+
+/**
+ * The browsers of the assistant and of the executor, started as Claude Code starts them, and the
+ * password vault of every realm that has one.
+ */
+function browserChecks(config: Config, configs: Config[]): Check[] {
+  if (!config.browsers.enabled) return []
+  const installed = installedTools(config)
+  if (!installed.chromium && !installed.lightpanda)
+    return [
+      {
+        name: 'Browsers',
+        required: false,
+        run: () => {
+          throw new Error(
+            'not installed: run scripts/tools.sh as the gateway user (docs/browser.md)',
+          )
+        },
+      },
+    ]
+  const list: Check[] = []
+  const executor = config.executor.user
+  for (const [name, server] of Object.entries(
+    browserServers(config, 'assistant'),
+  )) {
+    const calls = browserCalls[name] ?? []
+    list.push({
+      name: `Browser ${name} of the assistant`,
+      required: false,
+      run: async () => readsPage(await checkServer(server, calls)),
+    })
+  }
+  for (const [name, server] of Object.entries(
+    browserServers(config, 'executor'),
+  )) {
+    const calls = browserCalls[name] ?? []
+    list.push({
+      name: `Browser ${name} of the executor`,
+      required: false,
+      run: async () => {
+        if (!executor) return readsPage(await checkServer(server, calls))
+        const output = await runAsUser(
+          executor,
+          launcherPath(config),
+          [
+            process.execPath,
+            '--disable-warning=ExperimentalWarning',
+            join(config.rootDir, 'src', 'browser', 'check.ts'),
+            JSON.stringify(server),
+            JSON.stringify(calls),
+          ],
+          { timeout: 180_000 },
+        )
+        // The result is the last line; warnings of Node may come before it.
+        return readsPage(
+          JSON.parse(output.split('\n').at(-1) ?? '{}') as CheckResult,
+        )
+      },
+    })
+  }
+  for (const own of configs) {
+    const account = own.connectors.bitwarden
+    const appData = browserFolders(own, 'assistant').bitwarden
+    if (!account || !appData) continue
+    list.push({
+      name:
+        own.realm === MAIN_REALM
+          ? 'Bitwarden'
+          : `Bitwarden of realm ${own.realm}`,
+      required: false,
+      run: async () => {
+        if (!installed.bitwarden)
+          throw new Error(
+            'the client is not installed: run scripts/tools.sh as the gateway user',
+          )
+        mkdirSync(appData, { recursive: true, mode: 0o700 })
+        const items = await new Vault({
+          ...account,
+          command: [process.execPath, toolPaths(own).bitwarden],
+          appData,
+        }).items()
+        const bare = items.filter(item => hostsOf(item.uris).length === 0)
+        return `${String(items.length)} logins${bare.length > 0 ? `; without a website, so never typed: ${bare.map(item => `"${item.name}"`).join(', ')}` : ''}`
       },
     })
   }
