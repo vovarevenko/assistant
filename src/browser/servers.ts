@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
 import type { McpStdioServerConfig } from '@anthropic-ai/claude-agent-sdk'
@@ -146,16 +146,10 @@ const boxing = (config: Config): boolean =>
   config.executor.sandbox && process.platform === 'linux'
 
 /**
- * The arguments of bubblewrap that run a server with the file system of the agent of `kind`:
- * everything read-only, the closed paths hidden, `writable` writable. A closed path that is not
- * there when the server starts has nothing to hide.
+ * The arguments of bubblewrap that every box starts with: the whole file system read-only, a
+ * process namespace of its own, none of the agent's tokens.
  */
-export function boxArguments(
-  config: Config,
-  kind: SessionKind,
-  writable: readonly string[],
-  exists: (path: string) => 'directory' | 'file' | undefined = kindOf,
-): string[] {
+export function boxArguments(): string[] {
   const args = [
     '--ro-bind',
     '/',
@@ -169,28 +163,51 @@ export function boxArguments(
     '--new-session',
   ]
   for (const name of HIDDEN_VARIABLES) args.push('--unsetenv', name)
-  for (const path of closedPaths(config, kind)) {
-    const type = exists(path)
-    if (type === 'directory') args.push('--tmpfs', path)
-    else if (type === 'file') args.push('--ro-bind', '/dev/null', path)
-  }
-  for (const path of writable) args.push('--bind', path, path)
   return args
 }
 
-function kindOf(path: string): 'directory' | 'file' | undefined {
-  try {
-    return statSync(path).isDirectory() ? 'directory' : 'file'
-  } catch {
-    return undefined
-  }
-}
+/**
+ * The shell script that starts a server in its box. It runs as the user of the server, which is
+ * not the gateway's for an executor, and only that user can tell what it sees:
+ *
+ * 1. the bubblewrap arguments of every box pass on as they are;
+ * 2. a closed path the user sees is hidden: a folder under an empty tmpfs, a file under
+ *    `/dev/null`. One it does not see (missing, or behind a folder it may not enter) stays out,
+ *    because bubblewrap cannot mount over it, and the user cannot read it anyway;
+ * 3. the writable folders are created and bound writable, after the hidden paths, so that a folder
+ *    inside a hidden one stays reachable;
+ * 4. the rest is the command of the server.
+ *
+ * Arguments: `<n> <bwrap and its arguments…> <n> <closed paths…> <n> <writable folders…>
+ * <command…>`, each list after the number of its items. POSIX sh has no arrays, so the script
+ * builds the command line of bubblewrap at the end of its own arguments and drops what it read.
+ */
+export const BOX_SCRIPT = [
+  'k=0',
+  'n=$1; shift',
+  'while [ "$n" -gt 0 ]; do set -- "$@" "$1"; shift; n=$((n - 1)); k=$((k + 1)); done',
+  'n=$1; shift',
+  'while [ "$n" -gt 0 ]; do',
+  '  if [ -d "$1" ]; then set -- "$@" --tmpfs "$1"; k=$((k + 2))',
+  '  elif [ -e "$1" ]; then set -- "$@" --ro-bind /dev/null "$1"; k=$((k + 3)); fi',
+  '  shift; n=$((n - 1))',
+  'done',
+  'n=$1; shift',
+  'while [ "$n" -gt 0 ]; do',
+  '  mkdir -p -m 700 -- "$1" || exit 1',
+  '  set -- "$@" --bind "$1" "$1"; k=$((k + 3)); shift; n=$((n - 1))',
+  'done',
+  'set -- "$@" --; k=$((k + 1))',
+  'n=$(($# - k))',
+  'while [ "$n" -gt 0 ]; do set -- "$@" "$1"; shift; n=$((n - 1)); done',
+  'exec "$@"',
+].join('\n')
 
 /**
- * The command of a server: `command` in a box with `writable` writable, created first by the
- * server's own user. Without the box, the command as it is.
+ * The command of a server: `command` in a box with the paths closed to the agent of `kind` hidden
+ * and `writable` writable. Without the box, the command as it is.
  */
-function serverCommand(
+export function serverCommand(
   config: Config,
   kind: SessionKind,
   writable: readonly string[],
@@ -198,19 +215,20 @@ function serverCommand(
 ): { command: string; args: string[] } {
   const [program = '', ...rest] = command
   if (!boxing(config)) return { command: program, args: rest }
+  const bwrap = ['bwrap', ...boxArguments()]
+  const closed = closedPaths(config, kind)
   return {
     command: 'sh',
     args: [
       '-c',
-      // The folders must be there before bubblewrap binds them, and only the user of the server
-      // (the executor's is not the gateway's) may create them.
-      'n=$1; shift; while [ "$n" -gt 0 ]; do mkdir -p -m 700 -- "$1" || exit 1; shift; n=$((n - 1)); done; exec "$@"',
+      BOX_SCRIPT,
       'sh',
+      String(bwrap.length),
+      ...bwrap,
+      String(closed.length),
+      ...closed,
       String(writable.length),
       ...writable,
-      'bwrap',
-      ...boxArguments(config, kind, writable),
-      '--',
       ...command,
     ],
   }

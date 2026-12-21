@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -10,11 +17,12 @@ import {
 } from '../src/agent/permissions.ts'
 import { closedPaths } from '../src/agent/settings.ts'
 import {
-  boxArguments,
+  BOX_SCRIPT,
   browserFolders,
   browserServers,
   CHROMIUM,
   LIGHTPANDA,
+  serverCommand,
   toolPaths,
 } from '../src/browser/servers.ts'
 import {
@@ -95,7 +103,6 @@ test('the vault reaches the Chromium of the assistant only', () => {
   for (const secret of Object.values(VAULT_ENV))
     assert.ok(!text.includes(secret))
   assert.ok(!text.includes('--bitwarden'))
-  assert.ok(!text.includes(config.paths.state))
   assert.ok(
     !commandText(executor[LIGHTPANDA] ?? { command: '' }).includes('BW_'),
   )
@@ -113,21 +120,86 @@ test('the assistant keeps its profile in the state folder, the executor in its o
     assert.ok(dir.startsWith(`${config.paths.executorConfig}/`), dir)
 })
 
-test('the box hides what the agent may not read and lets the server write its folders only', () => {
+test('the box hides the closed paths its user sees and skips those it cannot reach', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assistant-box-'))
+  const bwrap = join(dir, 'bwrap')
+  writeFileSync(bwrap, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n')
+  chmodSync(bwrap, 0o755)
+  const folder = join(dir, 'state')
+  const file = join(dir, 'settings.json')
+  const missing = join(dir, 'missing')
+  // Like /var/lib/assistant/state for the executor: the parent is closed to the user.
+  const locked = join(dir, 'locked')
+  const behindLock = join(locked, 'state')
+  mkdirSync(folder)
+  writeFileSync(file, '')
+  mkdirSync(behindLock, { recursive: true })
+  chmodSync(locked, 0o000)
+  const profile = join(folder, 'browser', 'profile')
+  try {
+    const output = execFileSync(
+      'sh',
+      [
+        '-c',
+        BOX_SCRIPT,
+        'sh',
+        '4',
+        bwrap,
+        '--ro-bind',
+        '/',
+        '/',
+        '4',
+        folder,
+        file,
+        missing,
+        behindLock,
+        '1',
+        profile,
+        'server',
+        '--flag',
+        'two words',
+        '--',
+      ],
+      { encoding: 'utf8' },
+    )
+    const root = process.getuid?.() === 0
+    assert.deepEqual(output.split('\n').slice(0, -1), [
+      '--ro-bind',
+      '/',
+      '/',
+      '--tmpfs',
+      folder,
+      '--ro-bind',
+      '/dev/null',
+      file,
+      // Root enters every folder; anyone else does not see what lies behind the closed one.
+      ...(root ? ['--tmpfs', behindLock] : []),
+      // The writable folder comes after the hidden ones, so it stays reachable inside them.
+      '--bind',
+      profile,
+      profile,
+      '--',
+      'server',
+      '--flag',
+      'two words',
+      '--',
+    ])
+    assert.equal(statSync(profile).mode & 0o777, 0o700)
+  } finally {
+    chmodSync(locked, 0o700)
+  }
+})
+
+test('a boxed server gets the paths closed to the agent of its profile', () => {
   const config = configWith()
-  const closed = closedPaths(config, 'executor')
-  const args = boxArguments(config, 'executor', ['/w/profile'], path =>
-    path === closed[0] ? 'directory' : path === closed[1] ? 'file' : undefined,
-  )
-  assert.deepEqual(args.slice(0, 3), ['--ro-bind', '/', '/'])
-  assert.ok(args.includes('--unshare-pid'))
-  const text = args.join(' ')
-  if (closed[0]) assert.ok(text.includes(`--tmpfs ${closed[0]}`))
-  if (closed[1]) assert.ok(text.includes(`--ro-bind /dev/null ${closed[1]}`))
-  assert.ok(text.includes('--bind /w/profile /w/profile'))
-  assert.ok(text.includes('--unsetenv CLAUDE_CODE_OAUTH_TOKEN'))
-  // The binds of writable folders come after the hidden ones, so that they win.
-  assert.ok(text.indexOf('--bind /w/profile') > text.lastIndexOf('--tmpfs'))
+  for (const kind of ['assistant', 'executor'] as const) {
+    const { args } = serverCommand(config, kind, ['/w'], ['server'])
+    if (process.platform !== 'linux') continue
+    const closed = closedPaths(config, kind)
+    const at = args.indexOf(String(closed.length), args.indexOf('bwrap'))
+    assert.deepEqual(args.slice(at + 1, at + 1 + closed.length), closed)
+    assert.deepEqual(args.slice(-3), ['1', '/w', 'server'])
+  }
 })
 
 test('a boxed server is started through bubblewrap, an unboxed one directly', () => {
