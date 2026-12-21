@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 
+import { chromiumUserAgent } from './fingerprint.ts'
 import { takeLock } from './lock.ts'
 import {
   BrowserProxy,
@@ -122,29 +123,23 @@ const mcpVersion = (
   ) as { version: string }
 ).version
 
-/** A user agent without `HeadlessChrome`, which many sites refuse outright. */
-function userAgent(): string | undefined {
-  try {
-    const browsers = JSON.parse(
-      readFileSync(load.resolve('playwright-core/browsers.json'), 'utf8'),
-    ) as { browsers: { name: string; browserVersion?: string }[] }
-    const version = browsers.browsers.find(
-      browser => browser.name === 'chromium-headless-shell',
-    )?.browserVersion
-    const major = version?.split('.')[0]
-    return major
-      ? `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
 let context: BrowserContext | undefined
 let idleTimer: NodeJS.Timeout | undefined
 
 function log(message: string): void {
   process.stderr.write(`chromium server: ${message}\n`)
+}
+
+/** A user agent without `HeadlessChrome`, which many sites refuse outright. */
+function userAgent(): string | undefined {
+  try {
+    return chromiumUserAgent(load)
+  } catch (error) {
+    log(
+      `WARNING: Chromium keeps its HeadlessChrome user agent, which many sites refuse: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return undefined
+  }
 }
 
 async function launch(): Promise<BrowserContext> {
