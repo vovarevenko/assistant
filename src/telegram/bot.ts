@@ -11,6 +11,7 @@ import { folderInside, inboxRoot, writeInside } from '../files.ts'
 import { logger } from '../log.ts'
 import { shownTitle } from '../projects.ts'
 import type { Realms } from '../realms.ts'
+import { replyContext } from '../replies.ts'
 import { APPROVAL_PREFIX } from '../sessions/approvals.ts'
 import type { InboundMessage, Sessions } from '../sessions/service.ts'
 import type { Store } from '../store.ts'
@@ -351,6 +352,7 @@ async function toInbound(
       origin ? `[Forwarded message, author: ${origin}]` : '[Forwarded message]',
     )
   }
+  const lead = parts.length
   // Telegram puts the caption of an album on one of its messages; two captions are both kept.
   const texts = new Set(
     messages.flatMap(each => {
@@ -366,6 +368,9 @@ async function toInbound(
   }
 
   if (parts.length === 0) return undefined
+  // What the owner answers goes before the text. A service message that is a reply says nothing.
+  const replying = messages.map(each => replyContext(each)).find(Boolean)
+  if (replying) parts.splice(lead, 0, replying)
   return {
     chatId: message.chat.id,
     threadId: message.message_thread_id,

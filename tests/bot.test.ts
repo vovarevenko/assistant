@@ -8,6 +8,7 @@ import type { MessageOrigin, Update } from 'grammy/types'
 import type { Config } from '../src/config.ts'
 import type { Deployer } from '../src/deploy.ts'
 import { Limits } from '../src/limits.ts'
+import { quoteExcerpt } from '../src/reactions.ts'
 import { createRealm, Realms } from '../src/realms.ts'
 import { type InboundMessage, Sessions } from '../src/sessions/service.ts'
 import { Store } from '../src/store.ts'
@@ -1182,4 +1183,171 @@ test('albums with different identifiers are not mixed, and a single photo does n
   const second = inbounds.find(each => each.text.includes('second album'))
   assert.equal(first?.text.match(/Attachment saved/g)?.length, 2)
   assert.equal(second?.text.match(/Attachment saved/g)?.length, 3)
+})
+
+/** A message of the primary account that answers `reply`, as Telegram delivers it. */
+function replyTo(
+  text: string,
+  reply: Partial<NonNullable<Update['message']>>,
+  extra: Partial<NonNullable<Update['message']>> = {},
+): Update {
+  const update = message(PRIMARY_ID, { id: PRIMARY_ID, type: 'private' }, text)
+  if (update.message) {
+    update.message.reply_to_message = {
+      message_id: 3,
+      date: 1_796_699_000,
+      chat: { id: PRIMARY_ID, type: 'private', first_name: 'X' },
+      ...reply,
+    } as never
+    Object.assign(update.message, extra)
+  }
+  return update
+}
+
+const FROM_BOT = { id: 1, is_bot: true, first_name: 'Bot' }
+const FROM_OWNER = { id: PRIMARY_ID, is_bot: false, first_name: 'Owner' }
+
+test('a reply tells the session which message the owner answers', async () => {
+  const { bot, received } = await receivingBot()
+  await bot.handleUpdate(
+    replyTo('And this?', { from: FROM_BOT, text: 'Estoy al corriente.' }),
+  )
+  await bot.handleUpdate(
+    replyTo('And this one?', { from: FROM_OWNER, text: 'my own words' }),
+  )
+  assert.deepEqual(received, [
+    '[Owner replies to your message: «Estoy al corriente.»]\n\nAnd this?',
+    '[Owner replies to an earlier message of the owner: «my own words»]\n\nAnd this one?',
+  ])
+})
+
+test('a quoted passage is passed instead of the whole message', async () => {
+  const { bot, received } = await receivingBot()
+  await bot.handleUpdate(
+    replyTo(
+      'What is that?',
+      { from: FROM_BOT, text: 'Estoy al corriente de todo.' },
+      { quote: { text: 'al corriente', position: 6, is_manual: true } },
+    ),
+  )
+  assert.deepEqual(received, [
+    '[Owner replies, quoting a passage of your message: «al corriente»]\n\nWhat is that?',
+  ])
+})
+
+test('a long replied-to text is cut like the excerpt of a reaction', async () => {
+  const { bot, received } = await receivingBot()
+  const long = `${'a'.repeat(400)}${'b'.repeat(1200)}`
+  await bot.handleUpdate(replyTo('Why?', { from: FROM_BOT, text: long }))
+  assert.equal(
+    received[0],
+    `[Owner replies to your message: «${quoteExcerpt(long)}»]\n\nWhy?`,
+  )
+  assert.ok(received[0].includes('[…]'))
+})
+
+test('a reply to a message without text names what it is', async () => {
+  const { bot, received } = await receivingBot()
+  const photo = [{ file_id: 'p', file_unique_id: 'u', width: 9, height: 9 }]
+  await bot.handleUpdate(replyTo('Who is this?', { from: FROM_BOT, photo }))
+  await bot.handleUpdate(
+    replyTo('And the text?', { from: FROM_BOT, photo, caption: 'The cat' }),
+  )
+  await bot.handleUpdate(
+    replyTo('Read it', {
+      from: FROM_BOT,
+      document: { file_id: 'd', file_unique_id: 'd', file_name: 'plan.pdf' },
+    }),
+  )
+  assert.deepEqual(received, [
+    '[Owner replies to your message: a photo]\n\nWho is this?',
+    '[Owner replies to your message: a photo with the caption «The cat»]\n\nAnd the text?',
+    '[Owner replies to your message: a file "plan.pdf"]\n\nRead it',
+  ])
+})
+
+test('the reply to the message that opened a thread is not an answer to anything', async () => {
+  const { bot, received } = await receivingBot()
+  await bot.handleUpdate(
+    replyTo(
+      'Plain message',
+      {
+        message_id: 90,
+        message_thread_id: 90,
+        forum_topic_created: { name: 'Topic', icon_color: 1 },
+      },
+      { message_thread_id: 90, is_topic_message: true },
+    ),
+  )
+  // Even where the service message does not say what it is, the thread's own id gives it away.
+  await bot.handleUpdate(
+    replyTo(
+      'Another one',
+      { message_id: 90, message_thread_id: 90 },
+      { message_thread_id: 90, is_topic_message: true },
+    ),
+  )
+  assert.deepEqual(received, ['Plain message', 'Another one'])
+})
+
+test('a real reply inside a thread is still reported', async () => {
+  const { bot, received } = await receivingBot()
+  await bot.handleUpdate(
+    replyTo(
+      'What does it mean?',
+      { message_id: 95, message_thread_id: 90, from: FROM_BOT, text: 'Done' },
+      { message_thread_id: 90, is_topic_message: true },
+    ),
+  )
+  assert.deepEqual(received, [
+    '[Owner replies to your message: «Done»]\n\nWhat does it mean?',
+  ])
+})
+
+test('a reply to a message of another chat gives the quote and where it is from', async () => {
+  const { bot, received } = await receivingBot()
+  const update = message(
+    PRIMARY_ID,
+    { id: PRIMARY_ID, type: 'private' },
+    'Translate',
+  )
+  if (update.message) {
+    update.message.external_reply = {
+      origin: {
+        type: 'channel',
+        chat: { id: -100, type: 'channel', title: 'News' },
+        message_id: 5,
+        date: 1,
+      },
+    }
+    update.message.quote = { text: 'breaking news', position: 0 }
+  }
+  await bot.handleUpdate(update)
+  const without = message(
+    PRIMARY_ID,
+    { id: PRIMARY_ID, type: 'private' },
+    'And this?',
+  )
+  if (without.message) {
+    without.message.external_reply = {
+      origin: { type: 'hidden_user', sender_user_name: 'Eve', date: 1 },
+      photo: [{ file_id: 'p', file_unique_id: 'u', width: 9, height: 9 }],
+    }
+  }
+  await bot.handleUpdate(without)
+  assert.deepEqual(received, [
+    '[Owner replies, quoting a passage of a message from the channel "News": «breaking news»]\n\nTranslate',
+    '[Owner replies to a message from another chat; its text is not available (a photo)]\n\nAnd this?',
+  ])
+})
+
+test('a service message that is a reply does not become a message of the owner', async () => {
+  const { bot, received } = await receivingBot()
+  const update = replyTo('', { from: FROM_BOT, text: 'pinned' })
+  if (update.message) {
+    delete update.message.text
+    update.message.pinned_message = { message_id: 3 } as never
+  }
+  await bot.handleUpdate(update)
+  assert.deepEqual(received, [])
 })
