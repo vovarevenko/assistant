@@ -49,7 +49,7 @@ A unit is the smallest change that is complete and leaves the tree valid: at tha
 - **Subject**: lowercase, imperative, no trailing period; about 50 characters, longer when precision needs it. Backtick every code identifier and named UI entity — symbols, CSS classes, fields, env vars, config keys, file and package names, labels — even when it reads like a plain word: ``add `is_archived` to order types``. State the result, not the mechanics, and only what the diff proves: `update favicon`, not `regenerate favicons from updated logo`.
 - **Body**: rare — a second `-m '…'` only for a reason that is not obvious and does not fit the subject, never a retelling of the diff.
 
-```
+```text
 feat(api/orders): list available shipping methods for checkout
 fix(auth): use one-time code flow for phone verification
 refactor(checkout): rename `weights` to `allWeights` for clarity
